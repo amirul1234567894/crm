@@ -110,3 +110,72 @@ export function normalisePhone(input: string): string {
   if (/^01\d{9}$/.test(d)) d = "88" + d; // BD local
   return d;
 }
+
+
+/* ==========================================================================
+   Media (image / video / audio / document) -- Supabase e kichu save hoy na
+   ========================================================================== */
+
+export type WaMediaKind = "image" | "video" | "audio" | "document";
+
+/** File Meta te upload kore media id ferot dey. */
+export async function uploadMedia(creds: WaCreds, file: Blob, mimeType: string, filename: string): Promise<string> {
+  if (!creds.phoneNumberId || !creds.accessToken)
+    throw new Error("WhatsApp is not connected. Add credentials on the Settings page.");
+  const form = new FormData();
+  form.append("messaging_product", "whatsapp");
+  form.append("type", mimeType);
+  form.append("file", file, filename);
+  const res = await fetch(`${GRAPH}/${creds.phoneNumberId}/media`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${creds.accessToken}` },
+    body: form,
+    signal: AbortSignal.timeout(60000),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.id) {
+    const err = new Error(data?.error?.message || `Media upload failed (${res.status})`) as Error & { code?: number };
+    err.code = data?.error?.code;
+    throw err;
+  }
+  return String(data.id);
+}
+
+/** Upload kora media id diye message pathay. Returns provider message id. */
+export async function sendMedia(
+  creds: WaCreds,
+  to: string,
+  kind: WaMediaKind,
+  mediaId: string,
+  opts: { caption?: string; filename?: string } = {}
+): Promise<string> {
+  const media: Record<string, string> = { id: mediaId };
+  if (opts.caption && kind !== "audio") media.caption = opts.caption.slice(0, 1024);
+  if (kind === "document" && opts.filename) media.filename = opts.filename.slice(0, 240);
+  const data = await graphPost(`${creds.phoneNumberId}/messages`, creds.accessToken, {
+    messaging_product: "whatsapp",
+    recipient_type: "individual",
+    to,
+    type: kind,
+    [kind]: media,
+  });
+  return data?.messages?.[0]?.id ?? "";
+}
+
+/** Media id theke temporary download URL + mime. Expire hole null. */
+export async function getMediaInfo(
+  token: string,
+  mediaId: string
+): Promise<{ url: string; mime_type?: string; file_size?: number } | null> {
+  try {
+    const res = await fetch(`${GRAPH}/${mediaId}`, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!res.ok) return null;
+    const data = await res.json().catch(() => null);
+    return data?.url ? data : null;
+  } catch {
+    return null;
+  }
+}

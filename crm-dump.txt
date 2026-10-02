@@ -1,0 +1,2220 @@
+﻿
+
+===== lib\meta\whatsapp.ts =====
+   1: /**
+   2:  * WhatsApp Cloud API — send helpers.
+   3:  * Sob call e 15s timeout (audit M-13 fix).
+   4:  */
+   5: 
+   6: const GRAPH = "https://graph.facebook.com/v21.0";
+   7: 
+   8: export interface WaCreds {
+   9:   phoneNumberId: string;
+  10:   businessId?: string;
+  11:   accessToken: string;
+  12: }
+  13: 
+  14: async function graphPost(path: string, token: string, payload: unknown): Promise<any> {
+  15:   const res = await fetch(`${GRAPH}/${path}`, {
+  16:     method: "POST",
+  17:     headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+  18:     body: JSON.stringify(payload),
+  19:     signal: AbortSignal.timeout(15000),
+  20:   });
+  21:   const data = await res.json().catch(() => ({}));
+  22:   if (!res.ok) {
+  23:     const msg = data?.error?.message || `Meta API error ${res.status}`;
+  24:     const err = new Error(msg) as Error & { code?: number };
+  25:     err.code = data?.error?.code;
+  26:     throw err;
+  27:   }
+  28:   return data;
+  29: }
+  30: 
+  31: /** Free-form text (24h window er moddhe). Returns provider message id. */
+  32: export async function sendText(creds: WaCreds, to: string, text: string): Promise<string> {
+  33:   if (!creds.phoneNumberId || !creds.accessToken)
+  34:     throw new Error("WhatsApp is not connected. Add credentials on the Settings page.");
+  35:   const data = await graphPost(`${creds.phoneNumberId}/messages`, creds.accessToken, {
+  36:     messaging_product: "whatsapp",
+  37:     to,
+  38:     type: "text",
+  39:     text: { body: text.slice(0, 4096), preview_url: true },
+  40:   });
+  41:   return data?.messages?.[0]?.id ?? "";
+  42: }
+  43: 
+  44: /** Approved template — window er baire ekmatro rasta. */
+  45: export async function sendTemplate(
+  46:   creds: WaCreds,
+  47:   to: string,
+  48:   templateName: string,
+  49:   language: string,
+  50:   bodyParams: string[] = []
+  51: ): Promise<string> {
+  52:   const components =
+  53:     bodyParams.length > 0
+  54:       ? [{ type: "body", parameters: bodyParams.map((t) => ({ type: "text", text: t })) }]
+  55:       : undefined;
+  56:   const data = await graphPost(`${creds.phoneNumberId}/messages`, creds.accessToken, {
+  57:     messaging_product: "whatsapp",
+  58:     to,
+  59:     type: "template",
+  60:     template: { name: templateName, language: { code: language || "en" }, components },
+  61:   });
+  62:   return data?.messages?.[0]?.id ?? "";
+  63: }
+  64: 
+  65: /** Inbound message read mark (blue tick) — read status feature. */
+  66: export async function markRead(creds: WaCreds, providerMsgId: string): Promise<void> {
+  67:   if (!providerMsgId) return;
+  68:   await graphPost(`${creds.phoneNumberId}/messages`, creds.accessToken, {
+  69:     messaging_product: "whatsapp",
+  70:     status: "read",
+  71:     message_id: providerMsgId,
+  72:   }).catch(() => {});
+  73: }
+  74: 
+  75: /**
+  76:  * Phone normalise. BD: 01XXXXXXXXX → 8801XXXXXXXXX.
+  77:  * Onno country: + / 00 soriye digits rakhe (E.164 already dile untouched).
+  78:  */
+  79: /**
+  80:  * Phase 3, Section 5: read-only credential/asset check -- fetches the
+  81:  * phone number's own metadata (never sends a message) so "Test Connection"
+  82:  * can verify the access token + phone_number_id are actually valid and
+  83:  * belong to this WhatsApp Business Account, without any side effects.
+  84:  */
+  85: export async function testWhatsAppConnection(creds: WaCreds): Promise<{
+  86:   ok: boolean; displayNumber?: string; qualityRating?: string; error?: string; errorCode?: number;
+  87: }> {
+  88:   if (!creds.phoneNumberId || !creds.accessToken) {
+  89:     return { ok: false, error: "WhatsApp phone number ID or access token is not set." };
+  90:   }
+  91:   try {
+  92:     const res = await fetch(
+  93:       `${GRAPH}/${creds.phoneNumberId}?fields=display_phone_number,quality_rating`,
+  94:       { headers: { Authorization: `Bearer ${creds.accessToken}` }, signal: AbortSignal.timeout(15000) }
+  95:     );
+  96:     const data = await res.json().catch(() => ({}));
+  97:     if (!res.ok) {
+  98:       return { ok: false, error: data?.error?.message || `Meta API error ${res.status}`, errorCode: data?.error?.code };
+  99:     }
+ 100:     return { ok: true, displayNumber: data?.display_phone_number, qualityRating: data?.quality_rating };
+ 101:   } catch (err) {
+ 102:     return { ok: false, error: err instanceof Error ? err.message : "Network error contacting Meta." };
+ 103:   }
+ 104: }
+ 105: 
+ 106: export function normalisePhone(input: string): string {
+ 107:   let d = String(input || "").replace(/[^\d+]/g, "");
+ 108:   if (d.startsWith("+")) d = d.slice(1);
+ 109:   if (d.startsWith("00")) d = d.slice(2);
+ 110:   if (/^01\d{9}$/.test(d)) d = "88" + d; // BD local
+ 111:   return d;
+ 112: }
+
+===== lib\meta\webhook.ts =====
+   1: import { createAdminClient } from "@/lib/supabase/server";
+   2: import { sendText, normalisePhone } from "@/lib/meta/whatsapp";
+   3: import { sendDirectMessage, fetchProfile } from "@/lib/meta/messenger";
+   4: import { isWithinBusinessHours, type OrgCredentials } from "@/lib/tenant";
+   5: import { emitEvent } from "@/lib/events";
+   6: import { getLeadIntelligence } from "@/lib/ai/service";
+   7: import { handleMenuBot } from "@/lib/meta/menu-bot";
+   8: 
+   9: type Channel = "whatsapp" | "facebook" | "instagram";
+  10: 
+  11: /** Customer "STOP" likhle marketing bondho — WhatsApp quality rating er jonno joruri. */
+  12: const OPT_OUT_WORDS = [
+  13:   "stop", "unsubscribe", "opt out", "optout", "cancel",
+  14:   "বন্ধ", "বন্ধ করুন", "আর পাঠাবেন না",
+  15: ];
+  16: 
+  17: /* ==========================================================================
+  18:    Entry point
+  19:    ========================================================================== */
+  20: 
+  21: export async function processMetaWebhook(creds: OrgCredentials, body: any) {
+  22:   const db = createAdminClient();
+  23: 
+  24:   for (const entry of body.entry ?? []) {
+  25:     for (const change of entry.changes ?? []) {
+  26:       if (change.field === "messages") {
+  27:         await handleWhatsApp(db, creds, change.value);
+  28:       }
+  29:       if (change.field === "leadgen") {
+  30:         await handleLeadAd(db, creds, change.value);
+  31:       }
+  32:     }
+  33: 
+  34:     for (const ev of entry.messaging ?? []) {
+  35:       const channel: Channel = body.object === "instagram" ? "instagram" : "facebook";
+  36:       await handleDirectMessage(db, creds, ev, channel, entry.id);
+  37:     }
+  38:   }
+  39: 
+  40:   // n8n ke jananO — org info soho, jate workflow bujhte pare kar event
+  41:   if (creds.n8nWebhookUrl) {
+  42:     try {
+  43:       await fetch(creds.n8nWebhookUrl, {
+  44:         method: "POST",
+  45:         headers: {
+  46:           "Content-Type": "application/json",
+  47:           "x-crm-secret": creds.n8nSharedSecret || process.env.N8N_SHARED_SECRET || "",
+  48:         },
+  49:         body: JSON.stringify({
+  50:           type: "meta_event",
+  51:           org_id: creds.orgId,
+  52:           org_slug: creds.slug,
+  53:           payload: body,
+  54:         }),
+  55:         signal: AbortSignal.timeout(20000),
+  56:       });
+  57:     } catch (err) {
+  58:       console.error("n8n meta_event forward failed:", err);
+  59:     }
+  60:   }
+  61: }
+  62: 
+  63: /* ==========================================================================
+  64:    WhatsApp
+  65:    ========================================================================== */
+  66: 
+  67: async function handleWhatsApp(db: any, creds: OrgCredentials, value: any) {
+  68:   // Delivery / read receipts
+  69:   for (const st of value.statuses ?? []) {
+  70:     // Phase 3, Section 8: record WHEN each status transition happened, not
+  71:     // just the current status -- needed for delivery/read-time analytics
+  72:     // and so a later status update can never accidentally look like it
+  73:     // happened before an earlier one.
+  74:     const messagesPatch: Record<string, unknown> = {
+  75:       error_text: st.errors?.[0]?.title ?? null,
+  76:     };
+  77:         // Bug 4 fix: delivery webhooks can arrive out of order. Status only moves
+  78:     // forward (sent -> delivered -> read); "failed" always applies.
+  79:     const STATUS_RANK: Record<string, number> = { pending: 0, queued: 0, sending: 1, sent: 2, delivered: 3, read: 4 };
+  80:     const { data: curMsg } = await db
+  81:       .from("messages").select("status")
+  82:       .eq("org_id", creds.orgId).eq("provider_msg_id", st.id)
+  83:       .maybeSingle();
+  84:     const curRank = STATUS_RANK[(curMsg?.status as string) ?? ""] ?? -1;
+  85:     const newRank = STATUS_RANK[st.status] ?? -1;
+  86:     if (st.status === "failed" || newRank > curRank) {
+  87:       messagesPatch.status = st.status;
+  88:     }
+  89:     if (st.status === "delivered") messagesPatch.delivered_at = new Date().toISOString();
+  90:     if (st.status === "read") messagesPatch.read_at = new Date().toISOString();
+  91:     if (st.status === "failed") messagesPatch.failed_at = new Date().toISOString();
+  92:     await db
+  93:       .from("messages")
+  94:       .update(messagesPatch)
+  95:       .eq("org_id", creds.orgId)
+  96:       .eq("provider_msg_id", st.id);
+  97: 
+  98:     // Phase 1, Section 26: broadcast sends write to campaign_recipients, not
+  99:     // messages -- mirror the same status update there so Delivered/Read counts
+ 100:     // on the Campaigns and Broadcast Details pages actually move.
+ 101:     const recipientPatch: Record<string, unknown> = { status: st.status };
+ 102:     if (st.status === "delivered") recipientPatch.delivered_at = new Date().toISOString();
+ 103:     if (st.status === "read") recipientPatch.read_at = new Date().toISOString();
+ 104:     if (st.status === "failed") { recipientPatch.error_text = st.errors?.[0]?.title ?? null; recipientPatch.failed_at = new Date().toISOString(); }
+ 105:     await db
+ 106:       .from("campaign_recipients")
+ 107:       .update(recipientPatch)
+ 108:       .eq("org_id", creds.orgId)
+ 109:       .eq("provider_msg_id", st.id);
+ 110: 
+ 111:     // Phase 2, Section 22: surface delivered/read/failed as events too, so
+ 112:     // n8n (or a future automation-reporting dashboard) can track a
+ 113:     // message's full lifecycle without polling. event_id includes the
+ 114:     // status so delivered and read on the same provider_msg_id are two
+ 115:     // distinct events, not deduped against each other -- but Meta re-sending
+ 116:     // the SAME status update twice will correctly no-op.
+ 117:     if (st.status === "delivered" || st.status === "read" || st.status === "failed") {
+ 118:       const eventType = st.status === "delivered" ? "message.delivered"
+ 119:         : st.status === "read" ? "message.read" : "message.failed";
+ 120:       await emitEvent({
+ 121:         orgId: creds.orgId, eventType,
+ 122:         eventId: `msg-${st.status}:${st.id}`,
+ 123:         data: { provider_msg_id: st.id },
+ 124:       });
+ 125:     }
+ 126:   }
+ 127: 
+ 128:   for (const msg of value.messages ?? []) {
+ 129:     const waId = msg.from;
+ 130:     const phone = normalisePhone(waId);
+ 131:     const text = extractText(msg);
+ 132:     const referral = msg.referral ?? {};
+ 133: 
+ 134:     const lead = await upsertLead(db, creds.orgId, {
+ 135:       channel_uid: waId,
+ 136:       source: "whatsapp",
+ 137:       name: value.contacts?.[0]?.profile?.name ?? null,
+ 138:       phone,
+ 139:       query: text,
+ 140:       campaign_name: referral.headline ?? null,
+ 141:       ad_id: referral.source_id ?? null,
+ 142:     });
+ 143:     if (!lead) continue;
+ 144: 
+ 145:     const conv = await upsertConversation(db, creds.orgId, lead.id, "whatsapp", text, {
+ 146:       // 24-hour service window protita inbound message e reset hoy
+ 147:       window_expires_at: new Date(Date.now() + 24 * 3600_000).toISOString(),
+ 148:     });
+ 149: 
+ 150:     const inserted = await insertInbound(db, creds.orgId, conv.id, {
+ 151:       body: text,
+ 152:       msg_type: msg.type ?? "text",
+ 153:       provider_msg_id: msg.id,
+ 154:       media_id: extractMediaId(msg),
+ 155:       channel: "whatsapp",
+ 156:     });
+ 157:     if (!inserted) continue; // duplicate — Meta retry pathiyeche
+ 158: 
+ 159:     // Phase 4, Section 5/28: background lead-intelligence refresh -- never
+ 160:     // awaited, never blocks message processing, and getLeadIntelligence()
+ 161:     // internally throttles + no-ops entirely if AI is disabled for this org.
+ 162:     refreshLeadIntelligence(db, creds.orgId, lead.id).catch(() => {});
+ 163: 
+ 164:     if (await handleOptOut(db, creds, lead, conv, text, "whatsapp", waId)) continue;
+ 165: 
+ 166:     // Instant menu bot (Vercel) -- menus/canned replies in 1-2s; tricky text -> n8n
+ 167:     await handleMenuBot(db, creds, conv, lead, msg, value.contacts?.[0]?.profile?.name ?? "");
+ 168:   }
+ 169: }
+ 170: 
+ 171: /* ==========================================================================
+ 172:    Messenger + Instagram
+ 173:    ========================================================================== */
+ 174: 
+ 175: async function handleDirectMessage(
+ 176:   db: any,
+ 177:   creds: OrgCredentials,
+ 178:   ev: any,
+ 179:   channel: Channel,
+ 180:   pageId: string
+ 181: ) {
+ 182:   if (!ev.message || ev.message.is_echo) return;
+ 183:   const senderId = ev.sender?.id;
+ 184:   if (!senderId) return;
+ 185: 
+ 186:   const text = ev.message.text ?? "[attachment]";
+ 187:   const profile = await fetchProfile(senderId, creds.pageToken, channel === "instagram" ? "instagram" : "facebook", pageId);
+ 188: 
+ 189:   const lead = await upsertLead(db, creds.orgId, {
+ 190:     channel_uid: senderId,
+ 191:     source: channel,
+ 192:     name: profile.name,
+ 193:     phone: null,
+ 194:     query: text,
+ 195:     campaign_name: ev.referral?.source ?? null,
+ 196:     ad_id: ev.referral?.ad_id ?? null,
+ 197:   });
+ 198:   if (!lead) return;
+ 199: 
+ 200:   // Messenger 24 ghonta, Instagram 7 din
+ 201:   const windowHours = channel === "instagram" ? 168 : 24;
+ 202:   const conv = await upsertConversation(db, creds.orgId, lead.id, channel, text, {
+ 203:     window_expires_at: new Date(Date.now() + windowHours * 3600_000).toISOString(),
+ 204:   });
+ 205: 
+ 206:   const inserted = await insertInbound(db, creds.orgId, conv.id, {
+ 207:     body: text,
+ 208:     msg_type: ev.message.attachments?.length ? "image" : "text",
+ 209:     provider_msg_id: ev.message.mid,
+ 210:     media_id: ev.message.attachments?.[0]?.payload?.url ?? null,
+ 211:     channel,
+ 212:   });
+ 213:   if (!inserted) return;
+ 214: 
+ 215:   // Phase 4, Section 5/28: same background refresh as the WhatsApp path.
+ 216:   refreshLeadIntelligence(db, creds.orgId, lead.id).catch(() => {});
+ 217: 
+ 218:   if (await handleOptOut(db, creds, lead, conv, text, channel, senderId)) return;
+ 219: }
+ 220: 
+ 221: /* ==========================================================================
+ 222:    AUTO-REPLY ENGINE
+ 223:    Rule gulo age dekhe, na milleO fallback text.
+ 224:    ========================================================================== */
+ 225: 
+ 226: interface ReplyCtx {
+ 227:   lead: any;
+ 228:   conv: any;
+ 229:   text: string;
+ 230:   channel: Channel;
+ 231:   recipientId: string;
+ 232:   pageId?: string;
+ 233: }
+ 234: 
+ 235: async function runAutoReply(db: any, creds: OrgCredentials, ctx: ReplyCtx) {
+ 236:   // Blocked contact — kono reply na, kono automation na
+ 237:   if (ctx.lead.is_blocked) return;
+ 238: 
+ 239:   // Spam detection — org er spam keyword mille lead flag + silent skip
+ 240:   if (!ctx.lead.is_spam && (creds.spamKeywords ?? []).length) {
+ 241:     const low = (ctx.text || "").toLowerCase();
+ 242:     if (creds.spamKeywords.some((k) => k && low.includes(k.toLowerCase()))) {
+ 243:       await db.from("leads").update({ is_spam: true }).eq("id", ctx.lead.id);
+ 244:       await db.from("activity_log").insert({
+ 245:         org_id: creds.orgId, action: "lead_marked_spam", entity: "lead",
+ 246:         entity_id: ctx.lead.id, detail: { matched: true, channel: ctx.channel },
+ 247:       });
+ 248:       return;
+ 249:     }
+ 250:   }
+ 251:   if (ctx.lead.is_spam) return;
+ 252: 
+ 253:   // Smart auto-assignment — notun conversation e kom-busy agent
+ 254:   if (creds.autoAssignEnabled && ctx.conv.isNew) {
+ 255:     db.rpc("auto_assign_lead", { p_org: creds.orgId, p_lead: ctx.lead.id }).then(
+ 256:       async (r: any) => {
+ 257:         if (r?.data) {
+ 258:           await db.from("conversations")
+ 259:             .update({ assigned_to: r.data }).eq("id", ctx.conv.id);
+ 260:         }
+ 261:       }
+ 262:     );
+ 263:   }
+ 264: 
+ 265:   if (!creds.autoReplyEnabled) return;
+ 266: 
+ 267:   // Auto greeting — notun conversation e (rules er age, alada feature)
+ 268:   if (ctx.conv.isNew && creds.greetingMessage) {
+ 269:     await deliver(db, creds, ctx, personalise(creds.greetingMessage, ctx.lead));
+ 270:   }
+ 271: 
+ 272:   // Agent ei thread e 10 minute er moddhe reply diyeche → bot chup thakbe
+ 273:   if (await agentRepliedRecently(db, ctx.conv.id)) return;
+ 274: 
+ 275:   const lowered = (ctx.text || "").toLowerCase().trim();
+ 276: 
+ 277:   const { data: rules } = await db
+ 278:     .from("auto_reply_rules")
+ 279:     .select("*, templates(name, language, body_text)")
+ 280:     .eq("org_id", creds.orgId)
+ 281:     .eq("is_active", true)
+ 282:     .order("priority", { ascending: true });
+ 283: 
+ 284:   let replied = false;
+ 285: 
+ 286:   for (const rule of rules ?? []) {
+ 287:     if (!(rule.channels ?? []).includes(ctx.channel)) continue;
+ 288:     if (rule.only_first_message && !ctx.conv.isNew) continue;
+ 289:     if (!matchesRule(rule, lowered)) continue;
+ 290: 
+ 291:     // Lead er upor rule er effect
+ 292:     const patch: Record<string, unknown> = {};
+ 293:     if (rule.set_lead_status) patch.status = rule.set_lead_status;
+ 294:     if (rule.add_tag) {
+ 295:       patch.tags = Array.from(new Set([...(ctx.lead.tags ?? []), rule.add_tag]));
+ 296:     }
+ 297:     if (Object.keys(patch).length) {
+ 298:       await db.from("leads").update(patch).eq("id", ctx.lead.id);
+ 299:     }
+ 300: 
+ 301:     // n8n e pathao — okhane tui client onujayi node bosaabi
+ 302:     if (rule.forward_to_n8n && creds.n8nWebhookUrl) {
+ 303:       fetch(creds.n8nWebhookUrl, {
+ 304:         method: "POST",
+ 305:         headers: {
+ 306:           "Content-Type": "application/json",
+ 307:           "x-crm-secret": creds.n8nSharedSecret || process.env.N8N_SHARED_SECRET || "",
+ 308:         },
+ 309:         body: JSON.stringify({
+ 310:           type: "rule_matched",
+ 311:           tag: rule.n8n_tag,
+ 312:           org_id: creds.orgId,
+ 313:           org_slug: creds.slug,
+ 314:           rule_name: rule.name,
+ 315:           channel: ctx.channel,
+ 316:           conversation_id: ctx.conv.id,
+ 317:           lead: {
+ 318:             id: ctx.lead.id,
+ 319:             name: ctx.lead.name,
+ 320:             phone: ctx.lead.phone,
+ 321:             channel_uid: ctx.lead.channel_uid,
+ 322:             source: ctx.lead.source,
+ 323:           },
+ 324:           message: ctx.text,
+ 325:         }),
+ 326:       }).catch(() => {});
+ 327:     }
+ 328: 
+ 329:     if (rule.reply_text) {
+ 330:       await deliver(db, creds, ctx, personalise(rule.reply_text, ctx.lead));
+ 331:       replied = true;
+ 332:     }
+ 333: 
+ 334:     if (rule.stop_after_match) return;
+ 335:   }
+ 336: 
+ 337:   if (replied) return;
+ 338: 
+ 339:   // Kono rule mille nai → fallback
+ 340:   if (!creds.autoReplyText) return;
+ 341:   if (creds.replyOnlyFirstMsg && !ctx.conv.isNew) return;
+ 342: 
+ 343:   const open = isWithinBusinessHours(creds.businessHours);
+ 344:   const fallback = open
+ 345:     ? creds.autoReplyText
+ 346:     : creds.awayMessage || creds.businessHours.closed_text;
+ 347:   if (!fallback) return;
+ 348: 
+ 349:   // Business hours er baire holeo protita message e "bondho" bola bemanan —
+ 350:   // sudhu notun thread e ekbar
+ 351:   if (!open && !ctx.conv.isNew) return;
+ 352:   if (open && creds.replyOnlyFirstMsg && !ctx.conv.isNew) return;
+ 353: 
+ 354:   await deliver(db, creds, ctx, personalise(fallback, ctx.lead));
+ 355: }
+ 356: 
+ 357: function matchesRule(rule: any, loweredText: string): boolean {
+ 358:   if (rule.match_type === "any") return true;
+ 359:   const keys = (rule.keywords ?? []).map((k: string) => k.toLowerCase().trim()).filter(Boolean);
+ 360:   if (keys.length === 0) return false;
+ 361: 
+ 362:   switch (rule.match_type) {
+ 363:     case "equals":      return keys.some((k: string) => loweredText === k);
+ 364:     case "starts_with": return keys.some((k: string) => loweredText.startsWith(k));
+ 365:     case "contains":
+ 366:     default:            return keys.some((k: string) => loweredText.includes(k));
+ 367:   }
+ 368: }
+ 369: 
+ 370: function personalise(template: string, lead: any): string {
+ 371:   return template
+ 372:     .replace(/\{\{\s*name\s*\}\}/gi, lead?.name || "there")
+ 373:     .replace(/\{\{\s*phone\s*\}\}/gi, lead?.phone || "")
+ 374:     .replace(/\{\{\s*source\s*\}\}/gi, lead?.source || "");
+ 375: }
+ 376: 
+ 377: /** Message ta pathao ar thread e log koro. */
+ 378: async function deliver(db: any, creds: OrgCredentials, ctx: ReplyCtx, text: string) {
+ 379:   try {
+ 380:     let providerId: string | undefined;
+ 381: 
+ 382:     if (ctx.channel === "whatsapp") {
+ 383:       providerId = await sendText(
+ 384:         {
+ 385:           phoneNumberId: creds.waPhoneNumberId,
+ 386:           businessId: creds.waBusinessId,
+ 387:           accessToken: creds.pageToken,
+ 388:         },
+ 389:         ctx.recipientId,
+ 390:         text
+ 391:       );
+ 392:     } else {
+ 393:       providerId = await sendDirectMessage({
+ 394:         pageId: ctx.pageId!,
+ 395:         accessToken: creds.pageToken,
+ 396:         recipientId: ctx.recipientId,
+ 397:         text,
+ 398:       });
+ 399:     }
+ 400: 
+ 401:     await db.from("messages").insert({
+ 402:       org_id: creds.orgId,
+ 403:       conversation_id: ctx.conv.id,
+ 404:       direction: "out",
+ 405:       body: text,
+ 406:       msg_type: "text",
+ 407:       provider_msg_id: providerId,
+ 408:       is_automated: true,
+ 409:       status: "sent",
+ 410:       source: "automation",
+ 411:     });
+ 412: 
+ 413:     await db
+ 414:       .from("conversations")
+ 415:       .update({ last_message_at: new Date().toISOString(), last_message_text: text.slice(0, 200) })
+ 416:       .eq("id", ctx.conv.id);
+ 417:   } catch (err: any) {
+ 418:     console.error(`[${creds.slug}] auto-reply failed:`, err.message);
+ 419:     await db.from("messages").insert({
+ 420:       org_id: creds.orgId,
+ 421:       conversation_id: ctx.conv.id,
+ 422:       direction: "out",
+ 423:       body: text,
+ 424:       msg_type: "text",
+ 425:       is_automated: true,
+ 426:       status: "failed",
+ 427:       error_text: err.message,
+ 428:       source: "automation",
+ 429:     });
+ 430:   }
+ 431: }
+ 432: 
+ 433: async function agentRepliedRecently(db: any, conversationId: string): Promise<boolean> {
+ 434:   const { count } = await db
+ 435:     .from("messages")
+ 436:     .select("id", { count: "exact", head: true })
+ 437:     .eq("conversation_id", conversationId)
+ 438:     .eq("direction", "out")
+ 439:     .eq("is_automated", false)
+ 440:     .gte("created_at", new Date(Date.now() - 10 * 60_000).toISOString());
+ 441:   return (count ?? 0) > 0;
+ 442: }
+ 443: 
+ 444: /* ==========================================================================
+ 445:    Opt-out
+ 446:    ========================================================================== */
+ 447: 
+ 448: async function handleOptOut(
+ 449:   db: any,
+ 450:   creds: OrgCredentials,
+ 451:   lead: any,
+ 452:   conv: any,
+ 453:   text: string,
+ 454:   channel: Channel,
+ 455:   recipientId: string
+ 456: ): Promise<boolean> {
+ 457:   const lowered = (text || "").toLowerCase().trim();
+ 458:   const isOptOut = OPT_OUT_WORDS.some((w) => lowered === w || lowered.startsWith(w + " "));
+ 459:   if (!isOptOut) return false;
+ 460: 
+ 461:   await db
+ 462:     .from("leads")
+ 463:     .update({
+ 464:       opt_in: false, tags: Array.from(new Set([...(lead.tags ?? []), "opted-out"])),
+ 465:       automation_state: "opted_out", automation_stopped_at: new Date().toISOString(),
+ 466:       stop_reason: "Customer opted out via keyword.",
+ 467:     })
+ 468:     .eq("id", lead.id);
+ 469: 
+ 470:   await db.from("activity_log").insert({
+ 471:     org_id: creds.orgId,
+ 472:     action: "lead_opted_out",
+ 473:     entity: "lead",
+ 474:     entity_id: lead.id,
+ 475:     detail: { channel, text },
+ 476:   });
+ 477: 
+ 478:   // Phase 2, Section 20: n8n must stop/cancel all active automation for this
+ 479:   // lead the moment this fires -- keyed on lead.id so a duplicate STOP
+ 480:   // message doesn't re-emit (idempotent no-op via the unique constraint).
+ 481:   await emitEvent({
+ 482:     orgId: creds.orgId, eventType: "contact.opted_out",
+ 483:     eventId: `opted-out:${lead.id}`,
+ 484:     leadId: lead.id, conversationId: conv.id, channel,
+ 485:     data: { text },
+ 486:   });
+ 487: 
+ 488:   await deliver(
+ 489:     db,
+ 490:     creds,
+ 491:     {
+ 492:       lead, conv, text, channel, recipientId,
+ 493:       pageId: channel === "instagram" ? creds.fbPageId : creds.fbPageId,
+ 494:     },
+ 495:     "You have been unsubscribed. You will not receive further promotional messages."
+ 496:   );
+ 497: 
+ 498:   return true;
+ 499: }
+ 500: 
+ 501: /* ==========================================================================
+ 502:    Lead Ads (instant form)
+ 503:    ========================================================================== */
+ 504: 
+ 505: async function handleLeadAd(db: any, creds: OrgCredentials, value: any) {
+ 506:   const leadgenId = value.leadgen_id;
+ 507:   if (!leadgenId || !creds.accessToken) return;
+ 508: 
+ 509:   // P3 fix: token moved from query string to Authorization header so it
+ 510:   // never lands in URL/request logs. Also added a timeout -- this fetch
+ 511:   // had none and runs inside the webhook path.
+ 512:   const res = await fetch(`https://graph.facebook.com/v21.0/${leadgenId}`, {
+ 513:     headers: { Authorization: `Bearer ${creds.accessToken}` },
+ 514:     signal: AbortSignal.timeout(10000),
+ 515:   });
+ 516:   const data = await res.json().catch(() => null);
+ 517:   if (!data?.field_data) return;
+ 518: 
+ 519:   const fields: Record<string, string> = {};
+ 520:   for (const f of data.field_data) fields[f.name] = f.values?.[0] ?? "";
+ 521: 
+ 522:   const phone = normalisePhone(fields.phone_number || fields.phone || "");
+ 523:   const known = ["full_name", "name", "phone_number", "phone", "email"];
+ 524: 
+ 525:   await upsertLead(db, creds.orgId, {
+ 526:     channel_uid: phone || leadgenId,
+ 527:     source: "facebook",
+ 528:     name: fields.full_name || fields.name || null,
+ 529:     phone: phone || null,
+ 530:     email: fields.email || null,
+ 531:     query: Object.entries(fields)
+ 532:       .filter(([k]) => !known.includes(k))
+ 533:       .map(([k, v]) => `${k.replace(/_/g, " ")}: ${v}`)
+ 534:       .join("\n"),
+ 535:     ad_id: value.ad_id ?? null,
+ 536:     form_id: value.form_id ?? null,
+ 537:     campaign_name: value.campaign_name ?? null,
+ 538:   });
+ 539: }
+ 540: 
+ 541: /* ==========================================================================
+ 542:    Helpers
+ 543:    ========================================================================== */
+ 544: 
+ 545: function extractText(msg: any): string {
+ 546:   switch (msg.type) {
+ 547:     case "text":   return msg.text?.body ?? "";
+ 548:     case "button": return msg.button?.text ?? "";
+ 549:     case "interactive":
+ 550:       return msg.interactive?.button_reply?.title ?? msg.interactive?.list_reply?.title ?? "";
+ 551:     case "image":
+ 552:     case "video":
+ 553:     case "document":
+ 554:     case "audio":  return msg[msg.type]?.caption ?? `[${msg.type}]`;
+ 555:     default:       return `[${msg.type}]`;
+ 556:   }
+ 557: }
+ 558: 
+ 559: function extractMediaId(msg: any): string | null {
+ 560:   return msg?.image?.id ?? msg?.video?.id ?? msg?.document?.id ?? msg?.audio?.id ?? null;
+ 561: }
+ 562: 
+ 563: /** false ferot dile message ta duplicate (Meta retry). */
+ 564: async function insertInbound(
+ 565:   db: any,
+ 566:   orgId: string,
+ 567:   conversationId: string,
+ 568:   m: { body: string; msg_type: string; provider_msg_id?: string; media_id?: string | null; channel: string }
+ 569: ): Promise<boolean> {
+ 570:   const { data: inserted, error } = await db.from("messages").insert({
+ 571:     org_id: orgId,
+ 572:     conversation_id: conversationId,
+ 573:     direction: "in",
+ 574:     body: m.body,
+ 575:     msg_type: m.msg_type,
+ 576:     provider_msg_id: m.provider_msg_id,
+ 577:     media_url: m.media_id,
+ 578:     status: "delivered",
+ 579:     // Phase 3, Section 10: every message must identify its origin --
+ 580:     // this was the one path that never set a source at all.
+ 581:     source: "inbound_customer",
+ 582:   }).select("id").single();
+ 583: 
+ 584:   // 23505 = unique violation = age-i eshechilo
+ 585:   if (error && error.code === "23505") return false;
+ 586:   if (error) { console.error("insertInbound:", error.message); return true; }
+ 587: 
+ 588:   // Phase 2, Section 18: this is what tells n8n to stop pending follow-ups.
+ 589:   // event_id keyed on provider_msg_id (when present) so a Meta webhook retry
+ 590:   // of the SAME inbound message can't emit message.received twice -- but we
+ 591:   // still emit even without one (some inbound types may lack it) since the
+ 592:   // insert-level 23505 guard above already prevented this from being a
+ 593:   // duplicate delivery.
+ 594:   await emitEvent({
+ 595:     orgId, eventType: "message.received",
+ 596:     eventId: m.provider_msg_id ? `msg-received:${m.provider_msg_id}` : undefined,
+ 597:     conversationId, messageId: inserted?.id ?? null,
+ 598:     channel: m.channel,
+ 599:     data: { body: m.body, msg_type: m.msg_type },
+ 600:   });
+ 601:   return true;
+ 602: }
+ 603: 
+ 604: /**
+ 605:  * Phase 4, Section 5/6/7/9/10/28: refreshes a lead's AI score/intent from
+ 606:  * its recent conversation. Throttled (skips if analyzed in the last 30
+ 607:  * minutes) so a fast back-and-forth conversation does not re-run this on
+ 608:  * every single inbound message.
+ 609:  */
+ 610: async function refreshLeadIntelligence(db: any, orgId: string, leadId: string): Promise<void> {
+ 611:   const { data: lead } = await db.from("leads")
+ 612:     .select("id, name, source, campaign_name, ai_updated_at")
+ 613:     .eq("id", leadId).maybeSingle();
+ 614:   if (!lead) return;
+ 615: 
+ 616:   if (lead.ai_updated_at && Date.now() - new Date(lead.ai_updated_at).getTime() < 30 * 60_000) {
+ 617:     return;
+ 618:   }
+ 619: 
+ 620:   const { data: recentMessages } = await db
+ 621:     .from("messages")
+ 622:     .select("direction, body, created_at, conversation_id, conversations!inner(lead_id)")
+ 623:     .eq("conversations.lead_id", leadId)
+ 624:     .order("created_at", { ascending: false })
+ 625:     .limit(10);
+ 626: 
+ 627:   const ordered = (recentMessages ?? [])
+ 628:     .slice().reverse()
+ 629:     .map((m: any) => ({ direction: m.direction, body: m.body ?? "" }));
+ 630:   if (!ordered.length) return;
+ 631: 
+ 632:   const result = await getLeadIntelligence(orgId, {
+ 633:     leadName: lead.name, leadSource: lead.source, campaignName: lead.campaign_name,
+ 634:     recentMessages: ordered,
+ 635:   });
+ 636:   if (!result) return;
+ 637: 
+ 638:   await db.from("leads").update({
+ 639:     ai_score: result.score,
+ 640:     ai_score_reasons: result.score_reasons,
+ 641:     ai_intent: result.intent,
+ 642:     ai_confidence: result.confidence,
+ 643:     ai_updated_at: new Date().toISOString(),
+ 644:   }).eq("id", leadId);
+ 645: }
+ 646: 
+ 647: async function upsertLead(
+ 648:   db: any,
+ 649:   orgId: string,
+ 650:   input: {
+ 651:     channel_uid: string;
+ 652:     source: string;
+ 653:     name?: string | null;
+ 654:     phone?: string | null;
+ 655:     email?: string | null;
+ 656:     query?: string | null;
+ 657:     campaign_name?: string | null;
+ 658:     ad_id?: string | null;
+ 659:     form_id?: string | null;
+ 660:   }
+ 661: ) {
+ 662:   const { data: existing } = await db
+ 663:     .from("leads")
+ 664:     .select("*")
+ 665:     .eq("org_id", orgId)
+ 666:     .eq("channel_uid", input.channel_uid)
+ 667:     .eq("source", input.source)
+ 668:     .maybeSingle();
+ 669: 
+ 670:   if (existing) {
+ 671:     const patch: Record<string, unknown> = {};
+ 672:     if (!existing.name && input.name) patch.name = input.name;
+ 673:     if (!existing.phone && input.phone) patch.phone = input.phone;
+ 674:     if (!existing.email && input.email) patch.email = input.email;
+ 675:     if (Object.keys(patch).length) {
+ 676:       await db.from("leads").update(patch).eq("id", existing.id);
+ 677:     }
+ 678:     return { ...existing, ...patch };
+ 679:   }
+ 680: 
+ 681:   const { data, error } = await db
+ 682:     .from("leads")
+ 683:     .insert({
+ 684:       org_id: orgId,
+ 685:       channel_uid: input.channel_uid,
+ 686:       source: input.source,
+ 687:       name: input.name ?? null,
+ 688:       phone: input.phone ?? null,
+ 689:       email: input.email ?? null,
+ 690:       query: input.query ?? null,
+ 691:       campaign_name: input.campaign_name ?? null,
+ 692:       ad_id: input.ad_id ?? null,
+ 693:       form_id: input.form_id ?? null,
+ 694:       status: "new",
+ 695:     })
+ 696:     .select()
+ 697:     .single();
+ 698: 
+ 699:   if (!error && data) {
+ 700:     // Phase 2, Section 12/13: this is the trigger point for n8n's
+ 701:     // new-lead automation. event_id is derived from the new lead's own id
+ 702:     // (which only exists once, exactly once) rather than random, so a
+ 703:     // retry of this exact insert can never double-emit.
+ 704:     await emitEvent({
+ 705:       orgId, eventType: "lead.created", eventId: `lead-created:${data.id}`,
+ 706:       leadId: data.id, channel: input.source, source: input.source,
+ 707:       // channel_uid included so n8n can reply to Messenger/IG leads too --
+ 708:       // data.phone is null for those, PSID/IGSID lives in channel_uid.
+ 709:       data: { name: data.name, phone: data.phone, channel_uid: data.channel_uid, campaign_name: data.campaign_name },
+ 710:     });
+ 711:   }
+ 712: 
+ 713:   if (error) {
+ 714:     // Race: duita webhook ek shathe eshe gache
+ 715:     const { data: retry } = await db
+ 716:       .from("leads").select("*")
+ 717:       .eq("org_id", orgId).eq("channel_uid", input.channel_uid)
+ 718:       .eq("source", input.source).maybeSingle();
+ 719:     return retry;
+ 720:   }
+ 721:   return data;
+ 722: }
+ 723: 
+ 724: async function upsertConversation(
+ 725:   db: any,
+ 726:   orgId: string,
+ 727:   leadId: string,
+ 728:   channel: string,
+ 729:   lastText: string,
+ 730:   extra: Record<string, unknown>
+ 731: ) {
+ 732:   const { data: existing } = await db
+ 733:     .from("conversations")
+ 734:     .select("*")
+ 735:     .eq("org_id", orgId)
+ 736:     .eq("lead_id", leadId)
+ 737:     .eq("channel", channel)
+ 738:     .maybeSingle();
+ 739: 
+ 740:   if (existing) {
+ 741:     const patch: Record<string, unknown> = {
+ 742:       last_message_at: new Date().toISOString(),
+ 743:       last_message_text: lastText.slice(0, 200),
+ 744:       is_open: true,
+ 745:       ...extra,
+ 746:     };
+ 747:     // Closed thread e customer abar likhle → reopen + SLA timer notun kore
+ 748:     if (existing.status === "closed") {
+ 749:       patch.status = "open";
+ 750:       patch.first_inbound_at = new Date().toISOString();
+ 751:       patch.first_response_at = null;
+ 752:       patch.sla_first_breached = false;
+ 753:       patch.sla_resolve_breached = false;
+ 754:       patch.closed_at = null;
+ 755:     } else if (!existing.first_inbound_at) {
+ 756:       patch.first_inbound_at = new Date().toISOString();
+ 757:     }
+ 758:     await db.from("conversations").update(patch).eq("id", existing.id);
+ 759:     // P3 fix: unread_count is incremented atomically in SQL (017) instead
+ 760:     // of read-then-write -- two near-simultaneous webhooks were both
+ 761:     // reading the same old value and losing a count.
+ 762:     await db.rpc("increment_unread", { p_conversation_id: existing.id });
+ 763:     return { ...existing, ...patch, unread_count: (existing.unread_count ?? 0) + 1, isNew: false };
+ 764:   }
+ 765: 
+ 766:   const { data } = await db
+ 767:     .from("conversations")
+ 768:     .insert({
+ 769:       org_id: orgId,
+ 770:       lead_id: leadId,
+ 771:       channel,
+ 772:       last_message_at: new Date().toISOString(),
+ 773:       last_message_text: lastText.slice(0, 200),
+ 774:       unread_count: 1,
+ 775:       status: "open",
+ 776:       first_inbound_at: new Date().toISOString(),
+ 777:       ...extra,
+ 778:     })
+ 779:     .select()
+ 780:     .single();
+ 781: 
+ 782:   return { ...data, isNew: true };
+ 783: }
+
+===== app\api\messages\send\route.ts =====
+   1: import { NextRequest, NextResponse } from "next/server";
+   2: import { requireOrg, getOrgCredentials, checkSendCap, getConnectionBlockReason, markConnectionInvalidOnAuthError } from "@/lib/tenant";
+   3: import { createAdminClient } from "@/lib/supabase/server";
+   4: import { sendText, sendTemplate } from "@/lib/meta/whatsapp";
+   5: import { sendDirectMessage } from "@/lib/meta/messenger";
+   6: import { parseBody, sendMessage } from "@/lib/schemas";
+   7: import { limits } from "@/lib/ratelimit";
+   8: import { sanitizeProviderError, jsonError } from "@/lib/errors";
+   9: import { fillVariables } from "@/lib/personalise";
+  10: import { resolveTemplateParams, hasMissingVariables, type VariableMapping } from "@/lib/templateVariables";
+  11: import { emitEvent } from "@/lib/events";
+  12: 
+  13: export const dynamic = "force-dynamic";
+  14: 
+  15: export async function POST(req: NextRequest) {
+  16:   const guard = await requireOrg();
+  17:   if ("error" in guard) return jsonError(guard.error, guard.status);
+  18:   const { ctx } = guard;
+  19: 
+  20:   const rl = await limits.send(ctx.orgId);
+  21:   if (!rl.success) return jsonError("Too many messages. Wait a minute.", 429);
+  22: 
+  23:   const parsed = parseBody(sendMessage, await req.json().catch(() => null));
+  24:   if (!parsed.ok) return jsonError(parsed.error);
+  25:   const { conversationId, text, templateId } = parsed.data;
+  26: 
+  27:   const db = createAdminClient();
+  28: 
+  29:   const { data: conv } = await db
+  30:     .from("conversations")
+  31:     .select("*, leads(*)")
+  32:     .eq("id", conversationId)
+  33:     .eq("org_id", ctx.orgId)
+  34:     .maybeSingle();
+  35:   if (!conv) return jsonError("Conversation not found.", 404);
+  36:   const lead = conv.leads as any;
+  37: 
+  38:   if (lead?.is_blocked) return jsonError("This contact is blocked. Unblock to reply.", 409);
+  39:   // Phase 1, Section 14: opt-out applies to ALL outbound messages, including
+  40:   // templates. A closed 24h window is exactly the situation where a template
+  41:   // is used to re-engage someone -- that is the proactive/marketing case
+  42:   // opt-out exists to prevent, so it must not be exempted here.
+  43:   if (!lead?.opt_in)
+  44:     return jsonError("This contact opted out of messages.", 409);
+  45: 
+  46:   // OWNERSHIP LOCK -- block replies if someone else is actively on this thread
+  47:   if (
+  48:     conv.claimed_by &&
+  49:     conv.claimed_by !== ctx.userId &&
+  50:     conv.claimed_at &&
+  51:     new Date(conv.claimed_at).getTime() > Date.now() - 90_000
+  52:   ) {
+  53:     const { data: who } = await db.from("profiles").select("full_name, email")
+  54:       .eq("id", conv.claimed_by).maybeSingle();
+  55:     return jsonError(
+  56:       `${who?.full_name || who?.email || "Another teammate"} is replying to this conversation.`,
+  57:       423
+  58:     );
+  59:   }
+  60: 
+  61:   const creds = await getOrgCredentials(ctx.orgId);
+  62:   if (!creds) return jsonError("Workspace is not configured.", 500);
+  63: 
+  64:   // Phase 3, Section 42: refuse to send against a connection already known
+  65:   // to be broken, instead of hitting Meta with a request that will fail.
+  66:   const blockReason = await getConnectionBlockReason(ctx.orgId);
+  67:   if (blockReason) return jsonError(blockReason, 409);
+  68: 
+  69:   const cap = await checkSendCap(ctx.orgId, creds.dailySendCap, creds.businessHours.tz);
+  70:   if (!cap.allowed)
+  71:     return jsonError(`Daily send limit reached (${cap.cap}). Try again tomorrow.`, 429);
+  72: 
+  73:   // Template path (window closed) or free text
+  74:   let body = text ?? "";
+  75:   let providerId = "";
+  76:   try {
+  77:     if (templateId) {
+  78:       // Bug 6 fix: WhatsApp templates only work on WhatsApp conversations.
+  79:       if (conv.channel !== "whatsapp") {
+  80:         return jsonError("Templates can only be sent on WhatsApp conversations.", 409);
+  81:       }
+  82:       const { data: tpl } = await db.from("templates").select("*")
+  83:         .eq("id", templateId).eq("org_id", ctx.orgId).maybeSingle();
+  84:       if (!tpl) return jsonError("Template not found.", 404);
+  85:       // Phase 3, Section 16: never send with a template that isn't (or is
+  86:       // no longer) Meta-approved -- this is a server-side re-check
+  87:       // independent of whatever the picker UI showed, since the template's
+  88:       // provider status can change between page-load and send.
+  89:       if (tpl.status !== "approved") {
+  90:         return jsonError(`This template is ${tpl.status}, not approved, and cannot be sent.`, 409);
+  91:       }
+  92:       // Bug 5 fix: templates with {{1}}.. variables were always sent with []
+  93:       // params, which Meta rejects. Same default mapping as campaigns/send.
+  94:       const varCount = tpl.variables ?? 0;
+  95:       let bodyParams: string[] = [];
+  96:       if (varCount > 0) {
+  97:         const mapping: VariableMapping[] = Array(varCount).fill({ source: "name" });
+  98:         if (hasMissingVariables(mapping, lead)) {
+  99:           return jsonError(
+ 100:             "This template needs contact data (e.g. name) that this contact is missing.", 409
+ 101:           );
+ 102:         }
+ 103:         bodyParams = resolveTemplateParams(mapping, lead);
+ 104:       }
+ 105:       body = fillVariables(tpl.body_text ?? tpl.name, {
+ 106:         name: lead?.name, phone: lead?.phone, business: ctx.name,
+ 107:       });
+ 108:       providerId = await sendTemplate(
+ 109:         { phoneNumberId: creds.waPhoneNumberId, accessToken: creds.accessToken },
+ 110:         lead?.channel_uid || lead?.phone || "",
+ 111:         tpl.name, tpl.language ?? "en", bodyParams
+ 112:       );
+ 113:     } else {
+ 114:       const windowOpen =
+ 115:         conv.window_expires_at && new Date(conv.window_expires_at).getTime() > Date.now();
+ 116:       if (conv.channel === "whatsapp" && !windowOpen) {
+ 117:         return jsonError(
+ 118:           "The 24-hour window has closed. Send an approved template instead.", 409
+ 119:         );
+ 120:       }
+ 121:       body = fillVariables(body, { name: lead?.name, phone: lead?.phone, business: ctx.name });
+ 122:       if (conv.channel === "whatsapp") {
+ 123:         providerId = await sendText(
+ 124:           { phoneNumberId: creds.waPhoneNumberId, accessToken: creds.accessToken },
+ 125:           lead?.channel_uid || lead?.phone || "", body
+ 126:         );
+ 127:       } else {
+ 128:         providerId = await sendDirectMessage({
+ 129:           pageId: conv.channel === "instagram"
+ 130:             ? creds.fbPageId
+ 131:             : creds.fbPageId,
+ 132:           accessToken: creds.pageToken,
+ 133:           recipientId: lead?.channel_uid || "",
+ 134:           text: body,
+ 135:         });
+ 136:       }
+ 137:     }
+ 138:   } catch (err) {
+ 139:     markConnectionInvalidOnAuthError(ctx.orgId, err);
+ 140:     const msg = sanitizeProviderError(err, ctx.orgId);
+ 141:     await db.from("messages").insert({
+ 142:       org_id: ctx.orgId, conversation_id: conversationId, direction: "out",
+ 143:       body, msg_type: templateId ? "template" : "text", status: "failed", failed_at: new Date().toISOString(),
+ 144:       error_text: msg, is_automated: false, sender_id: ctx.userId,
+ 145:       source: "manual_agent",
+ 146:     });
+ 147:     return jsonError(msg, 400);
+ 148:   }
+ 149: 
+ 150:   const { data: msg } = await db.from("messages").insert({
+ 151:     org_id: ctx.orgId, conversation_id: conversationId, direction: "out",
+ 152:     body, msg_type: templateId ? "template" : "text",
+ 153:     provider_msg_id: providerId, status: "sent",
+ 154:     is_automated: false, sender_id: ctx.userId,
+ 155:     source: "manual_agent",
+ 156:   }).select().single();
+ 157: 
+ 158:   // Phase 2, Section 19: an agent manually replying is the CRM-side signal
+ 159:   // for "human takeover" -- n8n should treat message.sent with
+ 160:   // source=manual_agent as a stop-automation trigger for this conversation,
+ 161:   // same as it treats message.received for a customer reply.
+ 162:   if (msg) {
+ 163:     await emitEvent({
+ 164:       orgId: ctx.orgId, eventType: "message.sent",
+ 165:       eventId: `msg-sent:${msg.id}`,
+ 166:       conversationId, messageId: msg.id, source: "manual_agent",
+ 167:       data: { body: body.slice(0, 200) },
+ 168:     });
+ 169:   }
+ 170: 
+ 171:   // Conversation update + FIRST RESPONSE SLA stamp + auto-open
+ 172:   const convPatch: Record<string, unknown> = {
+ 173:     last_message_at: new Date().toISOString(),
+ 174:     last_message_text: body.slice(0, 200),
+ 175:     unread_count: 0,
+ 176:   };
+ 177:   if (!conv.first_response_at && conv.first_inbound_at) {
+ 178:     convPatch.first_response_at = new Date().toISOString();
+ 179:   }
+ 180:   if (conv.status === "pending") convPatch.status = "open";
+ 181:   if (!conv.assigned_to) convPatch.assigned_to = ctx.userId; // first replier owns it
+ 182:   await db.from("conversations").update(convPatch).eq("id", conversationId);
+ 183: 
+ 184:   // Lead activity
+ 185:   const leadPatch: Record<string, unknown> = { last_activity_at: new Date().toISOString() };
+ 186: 
+ 187:   // Phase 2, Section 19: an agent replying while automation is still
+ 188:   // active/waiting on this lead is a human takeover -- stop the automation
+ 189:   // state here so /api/leads/:id/status reflects it immediately, not just
+ 190:   // via the message.sent event (which n8n might be slow to act on).
+ 191:   const { data: leadForTakeover } = await db.from("leads")
+ 192:     .select("automation_state").eq("id", conv.lead_id).maybeSingle();
+ 193:   let isHumanTakeover = false;
+ 194:   if (leadForTakeover && ["active", "waiting"].includes(leadForTakeover.automation_state)) {
+ 195:     leadPatch.automation_state = "human_handoff";
+ 196:     leadPatch.automation_stopped_at = new Date().toISOString();
+ 197:     leadPatch.stop_reason = "Agent manually replied (human takeover).";
+ 198:     isHumanTakeover = true;
+ 199:   }
+ 200: 
+ 201:   await db.from("leads").update(leadPatch).eq("id", conv.lead_id);
+ 202: 
+ 203:   // Phase 2, Section 9/19: a dedicated event (in addition to message.sent)
+ 204:   // so an n8n workflow can branch on "human took over" without having to
+ 205:   // inspect message.sent's source field itself.
+ 206:   if (isHumanTakeover) {
+ 207:     await emitEvent({
+ 208:       orgId: ctx.orgId, eventType: "conversation.human_takeover",
+ 209:       eventId: `human-takeover:${conv.lead_id}:${new Date().toISOString().slice(0, 16)}`,
+ 210:       leadId: conv.lead_id, conversationId, source: "manual_agent",
+ 211:       data: {},
+ 212:     });
+ 213:   }
+ 214: 
+ 215:   return NextResponse.json({ ok: true, message: msg });
+ 216: }
+
+===== lib\tenant.ts =====
+   1: import { createClient, createAdminClient } from "@/lib/supabase/server";
+   2: import { decrypt } from "@/lib/crypto";
+   3: 
+   4: export interface OrgContext {
+   5:   orgId: string;
+   6:   slug: string;
+   7:   name: string;
+   8:   status: "trial" | "active" | "suspended" | "archived";
+   9:   plan: string;
+  10:   role: "owner" | "manager" | "agent";
+  11:   isSuperadmin: boolean;
+  12:   userId: string;
+  13: }
+  14: 
+  15: export interface OrgCredentials {
+  16:   orgId: string;
+  17:   slug: string;
+  18:   status: string;
+  19:   waPhoneNumberId: string;
+  20:   waBusinessId: string;
+  21:   fbPageId: string;
+  22:   igAccountId: string;
+  23:   pageToken: string;
+  24:   accessToken: string;
+  25:   appSecret: string;
+  26:   verifyToken: string;
+  27:   n8nWebhookUrl: string;
+  28:   n8nSharedSecret: string;
+  29:   greetingMessage: string;
+  30:   awayMessage: string;
+  31:   spamKeywords: string[];
+  32:   autoAssignEnabled: boolean;
+  33:   slaEnabled: boolean;
+  34:   autoReplyEnabled: boolean;
+  35:   autoReplyText: string;
+  36:   replyOnlyFirstMsg: boolean;
+  37:   businessHours: BusinessHours;
+  38:   dailySendCap: number;
+  39: }
+  40: 
+  41: export interface BusinessHours {
+  42:   enabled: boolean;
+  43:   tz: string;
+  44:   open: string;
+  45:   close: string;
+  46:   days: number[];
+  47:   closed_text: string;
+  48: }
+  49: 
+  50: /* ==========================================================================
+  51:    Signed-in user er org
+  52:    ========================================================================== */
+  53: 
+  54: /** Ke login kore ache ar kon org e â€” na thakle null. */
+  55: export async function getOrgContext(): Promise<OrgContext | null> {
+  56:   const supabase = createClient();
+  57:   const {
+  58:     data: { user },
+  59:   } = await supabase.auth.getUser();
+  60:   if (!user) return null;
+  61: 
+  62:   const db = createAdminClient();
+  63:   const { data: profile } = await db
+  64:     .from("profiles")
+  65:     .select("org_id, role, is_superadmin, is_active, organizations(id, slug, name, status, plan)")
+  66:     .eq("id", user.id)
+  67:     .maybeSingle();
+  68: 
+  69:   if (!profile || !profile.is_active) return null;
+  70: 
+  71:   const org = profile.organizations as any;
+  72: 
+  73:   // Superadmin er nijer org na thakteo pare
+  74:   if (!profile.org_id && !profile.is_superadmin) return null;
+  75: 
+  76:   return {
+  77:     orgId: profile.org_id,
+  78:     slug: org?.slug ?? "",
+  79:     name: org?.name ?? "",
+  80:     status: org?.status ?? "trial",
+  81:     plan: org?.plan ?? "free",
+  82:     role: (profile.role as "owner" | "manager" | "agent") ?? "agent",
+  83:     isSuperadmin: !!profile.is_superadmin,
+  84:     userId: user.id,
+  85:   };
+  86: }
+  87: 
+  88: /**
+  89:  * API route er guard.
+  90:  * Fail hole { error, status } dey â€” success e { ctx }.
+  91:  *
+  92:  *   const guard = await requireOrg({ owner: true });
+  93:  *   if ("error" in guard) return NextResponse.json({ error: guard.error }, { status: guard.status });
+  94:  *   const { ctx } = guard;
+  95:  */
+  96: export async function requireOrg(
+  97:   opts: { owner?: boolean; manager?: boolean; superadmin?: boolean; allowSuspended?: boolean } = {}
+  98: ): Promise<{ ctx: OrgContext } | { error: string; status: number }> {
+  99:   const ctx = await getOrgContext();
+ 100: 
+ 101:   if (!ctx) return { error: "Please sign in again.", status: 401 };
+ 102: 
+ 103:   if (opts.superadmin && !ctx.isSuperadmin) {
+ 104:     return { error: "You do not have access to this.", status: 403 };
+ 105:   }
+ 106: 
+ 107:   if (opts.owner && ctx.role !== "owner" && !ctx.isSuperadmin) {
+ 108:     return { error: "Only the account owner can change this.", status: 403 };
+ 109:   }
+ 110: 
+ 111:   if (opts.manager && ctx.role === "agent" && !ctx.isSuperadmin) {
+ 112:     return { error: "Only a manager or the owner can do this.", status: 403 };
+ 113:   }
+ 114: 
+ 115:   if (!opts.allowSuspended && (ctx.status === "suspended" || ctx.status === "archived") && !ctx.isSuperadmin) {
+ 116:     return {
+ 117:       error:
+ 118:         ctx.status === "archived"
+ 119:           ? "This workspace has been archived. Please contact support."
+ 120:           : "This account is on hold. Please contact support.",
+ 121:       status: 402,
+ 122:     };
+ 123:   }
+ 124: 
+ 125:   return { ctx };
+ 126: }
+ 127: 
+ 128: /* ==========================================================================
+ 129:    Org credentials â€” sudhu server side. Token gulo ekhane decrypt hoy.
+ 130:    ========================================================================== */
+ 131: 
+ 132: const DEFAULT_HOURS: BusinessHours = {
+ 133:   enabled: false,
+ 134:   tz: "Asia/Dhaka",
+ 135:   open: "09:00",
+ 136:   close: "21:00",
+ 137:   days: [0, 1, 2, 3, 4, 5, 6],
+ 138:   closed_text: "We are closed right now. We will reply when we open.",
+ 139: };
+ 140: 
+ 141: /**
+ 142:  * P3 fix: decrypt() fails silently (returns "" + console.error only), so a
+ 143:  * changed/lost SECRETS_KEY surfaced as confusing "not configured" errors
+ 144:  * with the real cause buried in server logs. If a secret IS stored but
+ 145:  * decrypts to empty, log a critical Error Center entry so the workspace
+ 146:  * owner sees the real problem. Throttled to once/hour per org+secret per
+ 147:  * instance -- buildCredentials runs on every request.
+ 148:  */
+ 149: const decryptFailLoggedAt = new Map<string, number>();
+ 150: function decryptChecked(orgId: string, stored: string | null | undefined, name: string): string {
+ 151:   const plain = decrypt(stored);
+ 152:   if (stored && !plain) {
+ 153:     const key = `${orgId}:${name}`;
+ 154:     const last = decryptFailLoggedAt.get(key) ?? 0;
+ 155:     if (Date.now() - last > 60 * 60 * 1000) {
+ 156:       decryptFailLoggedAt.set(key, Date.now());
+ 157:       createAdminClient().rpc("log_error", {
+ 158:         p_org_id: orgId, p_severity: "critical", p_source: "crypto",
+ 159:         p_message: `Stored secret "${name}" could not be decrypted. The encryption key (SECRETS_KEY) has likely changed -- re-save the credentials on the Settings page.`,
+ 160:         p_context: { secret: name },
+ 161:       }).then(() => {}, () => {});
+ 162:     }
+ 163:   }
+ 164:   return plain;
+ 165: }
+ 166: 
+ 167: function buildCredentials(row: any): OrgCredentials {
+ 168:   const settings = row.org_settings ?? {};
+ 169:   const secrets = row.org_secrets ?? {};
+ 170: 
+ 171:   return {
+ 172:     orgId: row.id,
+ 173:     slug: row.slug,
+ 174:     status: row.status,
+ 175:     waPhoneNumberId: settings.wa_phone_number_id ?? "",
+ 176:     waBusinessId: settings.wa_business_id ?? "",
+ 177:     fbPageId: settings.fb_page_id ?? "",
+ 178:     igAccountId: settings.ig_account_id ?? "",
+ 179:     accessToken: decryptChecked(row.id, secrets.meta_access_token, "meta_access_token"),
+ 180:     pageToken: secrets.meta_page_token ? decryptChecked(row.id, secrets.meta_page_token, "meta_page_token") : decryptChecked(row.id, secrets.meta_access_token, "meta_access_token"),
+ 181:     appSecret: decryptChecked(row.id, secrets.meta_app_secret, "meta_app_secret"),
+ 182:     verifyToken: decryptChecked(row.id, secrets.webhook_verify_token, "webhook_verify_token"),
+ 183:     n8nWebhookUrl: settings.n8n_webhook_url ?? "",
+ 184:     n8nSharedSecret: decryptChecked(row.id, secrets.n8n_shared_secret, "n8n_shared_secret"),
+ 185:     greetingMessage: settings.greeting_message ?? "",
+ 186:     awayMessage: settings.away_message ?? "",
+ 187:     spamKeywords: settings.spam_keywords ?? [],
+ 188:     autoAssignEnabled: settings.auto_assign_enabled ?? false,
+ 189:     slaEnabled: settings.sla_enabled ?? true,
+ 190:     autoReplyEnabled: settings.auto_reply_enabled ?? true,
+ 191:     autoReplyText: settings.auto_reply_text ?? "",
+ 192:     replyOnlyFirstMsg: settings.reply_only_first_msg ?? false,
+ 193:     businessHours: { ...DEFAULT_HOURS, ...(settings.business_hours ?? {}) },
+ 194:     dailySendCap: settings.daily_send_cap ?? 250,
+ 195:   };
+ 196: }
+ 197: 
+ 198: const SELECT = `
+ 199:   id, slug, status,
+ 200:   org_settings ( * ),
+ 201:   org_secrets  ( * )
+ 202: `;
+ 203: 
+ 204: export async function getOrgCredentials(orgId: string): Promise<OrgCredentials | null> {
+ 205:   const db = createAdminClient();
+ 206:   const { data } = await db.from("organizations").select(SELECT).eq("id", orgId).maybeSingle();
+ 207:   return data ? buildCredentials(data) : null;
+ 208: }
+ 209: 
+ 210: export async function getOrgCredentialsBySlug(slug: string): Promise<OrgCredentials | null> {
+ 211:   const db = createAdminClient();
+ 212:   const { data } = await db.from("organizations").select(SELECT).eq("slug", slug).maybeSingle();
+ 213:   return data ? buildCredentials(data) : null;
+ 214: }
+ 215: 
+ 216: /**
+ 217:  * Slug chara webhook ashle (purono client) â€” Meta payload dekhe org khuji.
+ 218:  * WhatsApp: phone_number_id.  Messenger/Instagram: page id / ig account id.
+ 219:  */
+ 220: export async function resolveOrgFromMetaPayload(body: any): Promise<OrgCredentials | null> {
+ 221:   const db = createAdminClient();
+ 222:   const ids = new Set<string>();
+ 223: 
+ 224:   // C-7 fix: entry.id attacker-controlled (signature verify er AGE ashe).
+ 225:   // Meta ID sob shomoy numeric â€” onno kichu hole PostgREST filter injection.
+ 226:   const addId = (v: unknown) => {
+ 227:     const s = String(v ?? "");
+ 228:     if (/^\d{1,25}$/.test(s)) ids.add(s);
+ 229:   };
+ 230: 
+ 231:   for (const entry of body?.entry ?? []) {
+ 232:     addId(entry.id);
+ 233:     for (const change of entry.changes ?? []) {
+ 234:       addId(change?.value?.metadata?.phone_number_id);
+ 235:     }
+ 236:     for (const ev of entry.messaging ?? []) {
+ 237:       addId(ev?.recipient?.id);
+ 238:     }
+ 239:   }
+ 240: 
+ 241:   if (ids.size === 0) return null;
+ 242:   const list = Array.from(ids);
+ 243: 
+ 244:   const { data } = await db
+ 245:     .from("org_settings")
+ 246:     .select("org_id")
+ 247:     .or(
+ 248:       [
+ 249:         `wa_phone_number_id.in.(${list.join(",")})`,
+ 250:         `fb_page_id.in.(${list.join(",")})`,
+ 251:         `ig_account_id.in.(${list.join(",")})`,
+ 252:         `wa_business_id.in.(${list.join(",")})`,
+ 253:       ].join(",")
+ 254:     )
+ 255:     .limit(1)
+ 256:     .maybeSingle();
+ 257: 
+ 258:   return data?.org_id ? getOrgCredentials(data.org_id) : null;
+ 259: }
+ 260: 
+ 261: /* ==========================================================================
+ 262:    Business hours
+ 263:    ========================================================================== */
+ 264: 
+ 265: /** Ekhon ki business hours cholche? */
+ 266: export function isWithinBusinessHours(h: BusinessHours, now = new Date()): boolean {
+ 267:   if (!h.enabled) return true;
+ 268: 
+ 269:   const fmt = new Intl.DateTimeFormat("en-GB", {
+ 270:     timeZone: h.tz || "Asia/Dhaka",
+ 271:     hour: "2-digit",
+ 272:     minute: "2-digit",
+ 273:     weekday: "short",
+ 274:     hour12: false,
+ 275:   });
+ 276: 
+ 277:   const parts = Object.fromEntries(fmt.formatToParts(now).map((p) => [p.type, p.value]));
+ 278:   const dayIndex = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].indexOf(parts.weekday ?? "");
+ 279:   if (!h.days.includes(dayIndex)) return false;
+ 280: 
+ 281:   const minutes = Number(parts.hour) * 60 + Number(parts.minute);
+ 282:   const [oh, om] = (h.open || "00:00").split(":").map(Number);
+ 283:   const [ch, cm] = (h.close || "23:59").split(":").map(Number);
+ 284:   const openMin = oh * 60 + om;
+ 285:   const closeMin = ch * 60 + cm;
+ 286: 
+ 287:   // Raat 22:00 â€“ sokal 06:00 er moto overnight window
+ 288:   return closeMin >= openMin
+ 289:     ? minutes >= openMin && minutes <= closeMin
+ 290:     : minutes >= openMin || minutes <= closeMin;
+ 291: }
+ 292: 
+ 293: /* ==========================================================================
+ 294:    Daily send cap
+ 295:    ========================================================================== */
+ 296: 
+ 297: /**
+ 298:  * Phase 3, Section 42: if a send fails because of a Meta auth/permission
+ 299:  * problem (not a transient/recipient-specific error), record that on
+ 300:  * org_settings so subsequent sends can proactively refuse instead of
+ 301:  * hammering an account that will fail every single time until someone
+ 302:  * fixes the token. Fire-and-forget -- this must never block or fail the
+ 303:  * caller's own error handling.
+ 304:  */
+ 305: export function markConnectionInvalidOnAuthError(orgId: string, err: unknown): void {
+ 306:   const code = (err as { code?: number } | undefined)?.code;
+ 307:   let status: string | null = null;
+ 308:   if (code === 190) status = "expired";
+ 309:   else if (code === 200 || code === 10) status = "permission_error";
+ 310:   if (!status) return;
+ 311: 
+ 312:   const message = err instanceof Error ? err.message : String(err);
+ 313:   createAdminClient().from("org_settings").update({
+ 314:     meta_connection_status: status,
+ 315:     meta_connection_checked_at: new Date().toISOString(),
+ 316:     meta_connection_error: message.slice(0, 500),
+ 317:   }).eq("org_id", orgId).then(() => {}, () => {});
+ 318: }
+ 319: 
+ 320: /**
+ 321:  * Phase 3, Section 42: "Do NOT continue blindly sending messages" once a
+ 322:  * connection is known-bad. Call this before attempting a send; if it
+ 323:  * returns a blocking reason, refuse the send instead of hitting the
+ 324:  * provider (which would fail anyway) or, worse, appearing to succeed
+ 325:  * against stale cached credentials.
+ 326:  */
+ 327: export async function getConnectionBlockReason(orgId: string): Promise<string | null> {
+ 328:   const db = createAdminClient();
+ 329:   const { data } = await db.from("org_settings")
+ 330:     .select("meta_connection_status").eq("org_id", orgId).maybeSingle();
+ 331:   const status = data?.meta_connection_status;
+ 332:   if (status === "expired") return "The WhatsApp connection's access token has expired. Reconnect it on the Settings page before sending.";
+ 333:   if (status === "invalid") return "The WhatsApp connection is invalid. Test and fix it on the Settings page before sending.";
+ 334:   if (status === "permission_error") return "The WhatsApp connection is missing a required permission. Check it on the Settings page before sending.";
+ 335:   return null;
+ 336: }
+ 337: 
+ 338: /**
+ 339:  * P3 fix: the daily cap "day" used to start at UTC midnight, so e.g. a
+ 340:  * Dhaka workspace's cap reset at 6 AM local and early-morning sends were
+ 341:  * counted against the previous day. Now the day starts at LOCAL midnight
+ 342:  * in the workspace's business-hours timezone.
+ 343:  */
+ 344: function startOfLocalDayUtc(tz: string): string {
+ 345:   const now = new Date();
+ 346:   const fmt = new Intl.DateTimeFormat("en-CA", {
+ 347:     timeZone: tz || "Asia/Dhaka",
+ 348:     year: "numeric", month: "2-digit", day: "2-digit",
+ 349:     hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
+ 350:   });
+ 351:   const p = Object.fromEntries(fmt.formatToParts(now).map((x) => [x.type, x.value]));
+ 352:   // Seconds elapsed since local midnight, subtracted from "now" in UTC ==
+ 353:   // the UTC instant of local midnight. No tz database needed.
+ 354:   // Some engines report midnight as hour "24" with hour12:false -- normalise.
+ 355:   const secsSinceMidnight = (Number(p.hour) % 24) * 3600 + Number(p.minute) * 60 + Number(p.second);
+ 356:   return new Date(now.getTime() - secsSinceMidnight * 1000).toISOString();
+ 357: }
+ 358: 
+ 359: export async function checkSendCap(
+ 360:   orgId: string,
+ 361:   cap: number,
+ 362:   tz?: string
+ 363: ): Promise<{ allowed: boolean; sent: number; cap: number }> {
+ 364:   const db = createAdminClient();
+ 365:   const { count } = await db
+ 366:     .from("messages")
+ 367:     .select("id", { count: "exact", head: true })
+ 368:     .eq("org_id", orgId)
+ 369:     .eq("direction", "out")
+ 370:     .gte("created_at", startOfLocalDayUtc(tz ?? ""));
+ 371: 
+ 372:   const sent = count ?? 0;
+ 373:   return { allowed: sent < cap, sent, cap };
+ 374: }
+
+===== lib\supabase\server.ts =====
+   1: import { createServerClient, type CookieOptions } from "@supabase/ssr";
+   2: import { createClient as createSbClient } from "@supabase/supabase-js";
+   3: import { cookies } from "next/headers";
+   4: 
+   5: /** Request-scoped client — logged-in user er cookie diye (RLS enforce hoy). */
+   6: export function createClient() {
+   7:   const store = cookies();
+   8:   return createServerClient(
+   9:     process.env.NEXT_PUBLIC_SUPABASE_URL!,
+  10:     process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
+  11:     {
+  12:       cookies: {
+  13:         getAll: () => store.getAll(),
+  14:         setAll: (list: { name: string; value: string; options: CookieOptions }[]) => {
+  15:           try {
+  16:             list.forEach(({ name, value, options }) => store.set(name, value, options));
+  17:           } catch {
+  18:             /* Server Component theke set kora jay na — middleware handle kore */
+  19:           }
+  20:         },
+  21:       },
+  22:     }
+  23:   );
+  24: }
+  25: 
+  26: /** Service-role client — RLS bypass. SUDHU server e, kokhono browser e na. */
+  27: export function createAdminClient() {
+  28:   return createSbClient(
+  29:     process.env.NEXT_PUBLIC_SUPABASE_URL!,
+  30:     process.env.SUPABASE_SERVICE_ROLE_KEY!,
+  31:     { auth: { autoRefreshToken: false, persistSession: false } }
+  32:   );
+  33: }
+
+===== app\(app)\inbox\page.tsx =====
+   1: "use client";
+   2: 
+   3: import { useCallback, useEffect, useMemo, useRef, useState, Suspense } from "react";
+   4: import { useSearchParams, useRouter } from "next/navigation";
+   5: import { createClient } from "@/lib/supabase/client";
+   6: import { useOrg } from "@/components/OrgProvider";
+   7: import {
+   8:   IconSend, IconSearch, IconClock, IconStar, IconPin, IconArchive,
+   9:   IconTransfer, IconLock, IconBlock, IconBack,
+  10: } from "@/components/Icons";
+  11: 
+  12: /* ============================== types =================================== */
+  13: interface Conv {
+  14:   id: string; channel: string; status: string; priority: string;
+  15:   assigned_to: string | null; claimed_by: string | null; claimed_at: string | null;
+  16:   unread_count: number; last_message_at: string | null; last_message_text: string | null;
+  17:   window_expires_at: string | null; is_archived: boolean; lead_id: string;
+  18:   sla_first_breached: boolean;
+  19:   needs_human: boolean;
+  20:   handoff_reason: string | null;
+  21:   leads: { id: string; name: string | null; phone: string | null; source: string;
+  22:            is_blocked: boolean; is_spam: boolean; opt_in: boolean } | null;
+  23: }
+  24: interface Msg {
+  25:   id: string; direction: "in" | "out"; body: string | null; msg_type: string;
+  26:   status: string; error_text: string | null; is_automated: boolean;
+  27:   sender_id: string | null; created_at: string;
+  28: }
+  29: interface Canned { id: string; title: string; shortcut: string | null; category: string; body: string }
+  30: interface Member { id: string; full_name: string | null; email: string | null; role: string }
+  31: 
+  32: const CH_BADGE: Record<string, string> = {
+  33:   whatsapp: "bg-emerald-100 text-emerald-700 dark:bg-emerald-900/50 dark:text-emerald-300",
+  34:   facebook: "bg-blue-100 text-blue-700 dark:bg-blue-900/50 dark:text-blue-300",
+  35:   instagram: "bg-pink-100 text-pink-700 dark:bg-pink-900/50 dark:text-pink-300",
+  36: };
+  37: const PRIO_DOT: Record<string, string> = {
+  38:   low: "bg-slate-300", medium: "bg-sky-400", high: "bg-amber-500", urgent: "bg-rose-600",
+  39: };
+  40: 
+  41: function InboxInner() {
+  42:   const org = useOrg();
+  43:   const supabase = useMemo(() => createClient(), []);
+  44:   const router = useRouter();
+  45:   const params = useSearchParams();
+  46: 
+  47:   const [convs, setConvs] = useState<Conv[]>([]);
+  48:   const [pinned, setPinned] = useState<Set<string>>(new Set());
+  49:   const [starred, setStarred] = useState<Set<string>>(new Set());
+  50:   const [active, setActive] = useState<Conv | null>(null);
+  51:   const [msgs, setMsgs] = useState<Msg[]>([]);
+  52:   const [notes, setNotes] = useState<any[]>([]);
+  53:   const [members, setMembers] = useState<Member[]>([]);
+  54:   const [canned, setCanned] = useState<Canned[]>([]);
+  55: 
+  56:   const [tab, setTab] = useState<"reply" | "notes">("reply");
+  57:   const [filter, setFilter] = useState({ channel: "", status: "open", mine: false, unread: false, archived: false, needsHuman: false });
+  58:   const [q, setQ] = useState("");
+  59:   const [text, setText] = useState("");
+  60:   const [noteText, setNoteText] = useState("");
+  61:   const [busy, setBusy] = useState(false);
+  62:   const [error, setError] = useState("");
+  63:   const [lockedBy, setLockedBy] = useState<string | null>(null);
+  64:   const [showCanned, setShowCanned] = useState(false);
+  65:   const [showSchedule, setShowSchedule] = useState(false);
+  66:   const [scheduleAt, setScheduleAt] = useState("");
+  67:   const [showTransfer, setShowTransfer] = useState(false);
+  68:   const [aiBusy, setAiBusy] = useState(false);
+  69: 
+  70:   const endRef = useRef<HTMLDivElement>(null);
+  71:   const activeRef = useRef<Conv | null>(null);
+  72:   activeRef.current = active;
+  73: 
+  74:   /* -------------------------- list load + realtime ---------------------- */
+  75:   const loadConvs = useCallback(async () => {
+  76:     let query = supabase
+  77:       .from("conversations")
+  78:       .select("*, leads(id, name, phone, source, is_blocked, is_spam, opt_in)")
+  79:       .eq("is_archived", filter.archived)
+  80:       .order("last_message_at", { ascending: false })
+  81:       .limit(100);
+  82:     if (filter.channel) query = query.eq("channel", filter.channel);
+  83:     if (filter.status) query = query.eq("status", filter.status);
+  84:     if (filter.mine) query = query.eq("assigned_to", org.userId);
+  85:     if (filter.unread) query = query.gt("unread_count", 0);
+  86:     if (filter.needsHuman) query = query.eq("needs_human", true);
+  87:     const { data } = await query;
+  88:     setConvs((data as Conv[]) ?? []);
+  89:   }, [supabase, filter, org.userId]);
+  90: 
+  91:   useEffect(() => { loadConvs(); }, [loadConvs]);
+  92: 
+  93:   useEffect(() => {
+  94:     // Realtime subscription is filtered by org_id -- events from other
+  95:     // workspaces are never delivered to this client.
+  96:     const chan = supabase
+  97:       .channel("inbox")
+  98:       .on("postgres_changes",
+  99:         { event: "*", schema: "public", table: "conversations", filter: `org_id=eq.${org.orgId}` },
+ 100:         () => loadConvs())
+ 101:       .on("postgres_changes",
+ 102:         { event: "INSERT", schema: "public", table: "messages", filter: `org_id=eq.${org.orgId}` },
+ 103:         (payload) => {
+ 104:           const m = payload.new as Msg & { conversation_id: string };
+ 105:           if (activeRef.current && m.conversation_id === activeRef.current.id) {
+ 106:             setMsgs((prev) => (prev.some((x) => x.id === m.id) ? prev : [...prev, m]));
+ 107:           }
+ 108:         })
+ 109:       .subscribe();
+ 110:     return () => { supabase.removeChannel(chan); };
+ 111:   }, [supabase, org.orgId, loadConvs]);
+ 112: 
+ 113:   useEffect(() => {
+ 114:     supabase.from("pinned_conversations").select("conversation_id")
+ 115:       .then(({ data }) => setPinned(new Set((data ?? []).map((p: any) => p.conversation_id))));
+ 116:     supabase.from("profiles").select("id, full_name, email, role").eq("is_active", true)
+ 117:       .then(({ data }) => setMembers((data as Member[]) ?? []));
+ 118:     supabase.from("canned_responses").select("*").eq("is_active", true).order("category")
+ 119:       .then(({ data }) => setCanned((data as Canned[]) ?? []));
+ 120:   }, [supabase]);
+ 121: 
+ 122:   /* ------------------------------ open thread --------------------------- */
+ 123:   const openConv = useCallback(async (c: Conv) => {
+ 124:     setActive(c); setTab("reply"); setError(""); setLockedBy(null);
+ 125:     setMsgs([]); setNotes([]);
+ 126:     router.replace(`/inbox?c=${c.id}`, { scroll: false });
+ 127: 
+ 128:     const [{ data: m }, { data: n }] = await Promise.all([
+ 129:       supabase.from("messages").select("*").eq("conversation_id", c.id)
+ 130:         .order("created_at").limit(300),
+ 131:       supabase.from("notes").select("*, profiles:author(full_name, email)")
+ 132:         .eq("conversation_id", c.id).order("created_at"),
+ 133:     ]);
+ 134:     setMsgs((m as Msg[]) ?? []);
+ 135:     setNotes(n ?? []);
+ 136:     supabase.from("starred_messages").select("message_id")
+ 137:       .then(({ data }) => setStarred(new Set((data ?? []).map((s: any) => s.message_id))));
+ 138: 
+ 139:     // Ownership lock claim
+ 140:     const { data: claim } = await supabase.rpc("claim_conversation", { p_conv: c.id });
+ 141:     if (claim && !claim.ok && claim.locked_by) {
+ 142:       setLockedBy(claim.locked_by);
+ 143:     }
+ 144:     // Mark read
+ 145:     if (c.unread_count > 0) {
+ 146:       fetch(`/api/conversations/${c.id}`, {
+ 147:         method: "PATCH", headers: { "Content-Type": "application/json" },
+ 148:         body: JSON.stringify({ unread_count: 0 }),
+ 149:       });
+ 150:     }
+ 151:   }, [supabase, router]);
+ 152: 
+ 153:   // Deep link ?c=
+ 154:   useEffect(() => {
+ 155:     const cid = params.get("c");
+ 156:     if (cid && convs.length && (!active || active.id !== cid)) {
+ 157:       const c = convs.find((x) => x.id === cid);
+ 158:       if (c) openConv(c);
+ 159:     }
+ 160:     // eslint-disable-next-line react-hooks/exhaustive-deps
+ 161:   }, [convs, params]);
+ 162: 
+ 163:   // Lock heartbeat while thread open
+ 164:   useEffect(() => {
+ 165:     if (!active || lockedBy) return;
+ 166:     const t = setInterval(() => {
+ 167:       supabase.rpc("claim_conversation", { p_conv: active.id }).then(({ data }) => {
+ 168:         if (data && !data.ok && data.locked_by) setLockedBy(data.locked_by);
+ 169:       });
+ 170:     }, 45_000);
+ 171:     return () => {
+ 172:       clearInterval(t);
+ 173:       supabase.rpc("release_conversation", { p_conv: active.id });
+ 174:     };
+ 175:   }, [active, lockedBy, supabase]);
+ 176: 
+ 177:   useEffect(() => { endRef.current?.scrollIntoView({ behavior: "smooth" }); }, [msgs.length]);
+ 178: 
+ 179:   /* ------------------------------- actions ------------------------------ */
+ 180:   async function send() {
+ 181:     if (!active || !text.trim() || busy) return;
+ 182:     setBusy(true); setError("");
+ 183:     const res = await fetch("/api/messages/send", {
+ 184:       method: "POST", headers: { "Content-Type": "application/json" },
+ 185:       body: JSON.stringify({ conversationId: active.id, text: text.trim() }),
+ 186:     });
+ 187:     const data = await res.json().catch(() => ({}));
+ 188:     if (!res.ok) setError(data.error ?? "Could not send.");
+ 189:     else { setText(""); if (data.message) setMsgs((p) => [...p, data.message]); }
+ 190:     setBusy(false);
+ 191:   }
+ 192: 
+ 193:   async function schedule() {
+ 194:     if (!active || !text.trim() || !scheduleAt) return;
+ 195:     setBusy(true); setError("");
+ 196:     const res = await fetch("/api/messages/schedule", {
+ 197:       method: "POST", headers: { "Content-Type": "application/json" },
+ 198:       body: JSON.stringify({
+ 199:         conversationId: active.id, text: text.trim(),
+ 200:         sendAt: new Date(scheduleAt).toISOString(),
+ 201:       }),
+ 202:     });
+ 203:     const data = await res.json().catch(() => ({}));
+ 204:     if (!res.ok) setError(data.error ?? "Could not schedule.");
+ 205:     else { setText(""); setShowSchedule(false); setScheduleAt(""); }
+ 206:     setBusy(false);
+ 207:   }
+ 208: 
+ 209:   async function patchConv(patch: Record<string, unknown>) {
+ 210:     if (!active) return;
+ 211:     const res = await fetch(`/api/conversations/${active.id}`, {
+ 212:       method: "PATCH", headers: { "Content-Type": "application/json" },
+ 213:       body: JSON.stringify(patch),
+ 214:     });
+ 215:     const data = await res.json().catch(() => ({}));
+ 216:     if (!res.ok) { setError(data.error ?? "Update failed."); return; }
+ 217:     setActive((a) => (a ? ({ ...a, ...patch } as Conv) : a));
+ 218:     loadConvs();
+ 219:   }
+ 220: 
+ 221:   async function patchLead(patch: Record<string, unknown>) {
+ 222:     if (!active?.leads) return;
+ 223:     await supabase.from("leads").update(patch).eq("id", active.leads.id);
+ 224:     setActive((a) => a ? { ...a, leads: { ...a.leads!, ...patch } } as Conv : a);
+ 225:     loadConvs();
+ 226:   }
+ 227: 
+ 228:   /**
+ 229:    * Pause or resume the assistant on this thread. Pausing is also the
+ 230:    * "I'll take this one myself" button -- it stops every automated send
+ 231:    * until someone resumes it.
+ 232:    */
+ 233:   async function toggleAi(action: "handoff" | "resume") {
+ 234:     if (!active || aiBusy) return;
+ 235:     setAiBusy(true); setError("");
+ 236:     const reason = "An agent took this conversation over.";
+ 237:     const res = await fetch("/api/conversations/handoff", {
+ 238:       method: "POST", headers: { "Content-Type": "application/json" },
+ 239:       body: JSON.stringify({
+ 240:         conversation_id: active.id,
+ 241:         action,
+ 242:         reason: action === "handoff" ? reason : undefined,
+ 243:       }),
+ 244:     });
+ 245:     const data = await res.json().catch(() => ({}));
+ 246:     setAiBusy(false);
+ 247:     if (!res.ok) { setError(data.error ?? "Could not change the assistant."); return; }
+ 248:     setActive((a) => a ? ({
+ 249:       ...a,
+ 250:       needs_human: action === "handoff",
+ 251:       handoff_reason: action === "handoff" ? reason : null,
+ 252:     } as Conv) : a);
+ 253:     loadConvs();
+ 254:   }
+ 255:   async function togglePin() {
+ 256:     if (!active) return;
+ 257:     if (pinned.has(active.id)) {
+ 258:       await supabase.from("pinned_conversations").delete()
+ 259:         .eq("conversation_id", active.id).eq("user_id", org.userId);
+ 260:       setPinned((p) => { const n = new Set(p); n.delete(active.id); return n; });
+ 261:     } else {
+ 262:       await supabase.from("pinned_conversations").insert({
+ 263:         conversation_id: active.id, user_id: org.userId, org_id: org.orgId,
+ 264:       });
+ 265:       setPinned((p) => new Set(p).add(active.id));
+ 266:     }
+ 267:   }
+ 268: 
+ 269:   async function toggleStar(m: Msg) {
+ 270:     if (starred.has(m.id)) {
+ 271:       await supabase.from("starred_messages").delete()
+ 272:         .eq("message_id", m.id).eq("user_id", org.userId);
+ 273:       setStarred((p) => { const n = new Set(p); n.delete(m.id); return n; });
+ 274:     } else {
+ 275:       await supabase.from("starred_messages").insert({
+ 276:         message_id: m.id, user_id: org.userId, org_id: org.orgId,
+ 277:       });
+ 278:       setStarred((p) => new Set(p).add(m.id));
+ 279:     }
+ 280:   }
+ 281: 
+ 282:   async function addNote() {
+ 283:     if (!active || !noteText.trim()) return;
+ 284:     const mentions = members
+ 285:       .filter((m) => noteText.includes(`@${(m.full_name || m.email || "").split(" ")[0]}`))
+ 286:       .map((m) => m.id);
+ 287:     const { data } = await supabase.from("notes").insert({
+ 288:       org_id: org.orgId, conversation_id: active.id, lead_id: active.lead_id,
+ 289:       author: org.userId, body: noteText.trim(), mentions,
+ 290:     }).select("*, profiles:author(full_name, email)").single();
+ 291:     if (data) setNotes((p) => [...p, data]);
+ 292:     setNoteText("");
+ 293:   }
+ 294: 
+ 295:   function insertCanned(c: Canned) {
+ 296:     const lead = active?.leads;
+ 297:     const filled = c.body
+ 298:       .replace(/\{\{\s*(customer_)?name\s*\}\}/gi, lead?.name || "there")
+ 299:       .replace(/\{\{\s*phone\s*\}\}/gi, lead?.phone || "")
+ 300:       .replace(/\{\{\s*(company|business)(_name)?\s*\}\}/gi, org.name);
+ 301:     setText(filled);
+ 302:     setShowCanned(false);
+ 303:   }
+ 304: 
+ 305:   /* ----------------------------- derived -------------------------------- */
+ 306:   const filtered = convs
+ 307:     .filter((c) => {
+ 308:       if (!q) return true;
+ 309:       const l = c.leads;
+ 310:       const s = `${l?.name ?? ""} ${l?.phone ?? ""} ${c.last_message_text ?? ""}`.toLowerCase();
+ 311:       return s.includes(q.toLowerCase());
+ 312:     })
+ 313:     .sort((a, b) => Number(pinned.has(b.id)) - Number(pinned.has(a.id)));
+ 314: 
+ 315:   const windowOpen = active?.window_expires_at
+ 316:     ? new Date(active.window_expires_at).getTime() > Date.now()
+ 317:     : false;
+ 318:   const lockedName = lockedBy
+ 319:     ? members.find((m) => m.id === lockedBy)?.full_name || "a teammate"
+ 320:     : null;
+ 321:   const cannedMatch = text.startsWith("/")
+ 322:     ? canned.filter((c) => c.shortcut?.startsWith(text.split(" ")[0]))
+ 323:     : [];
+ 324: 
+ 325:   /* ------------------------------- render ------------------------------- */
+ 326:   return (
+ 327:     <div className="flex h-[calc(100vh-3rem)] min-h-0">
+ 328:       {/* ------------ list pane ------------- */}
+ 329:       <div className={`flex w-full flex-col border-r border-line dark:border-slate-800 md:w-80 lg:w-96 ${active ? "hidden md:flex" : "flex"}`}>
+ 330:         <div className="space-y-2 border-b border-line p-3 dark:border-slate-800">
+ 331:           <div className="relative">
+ 332:             <span className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-muted">
+ 333:               <IconSearch className="h-4 w-4" />
+ 334:             </span>
+ 335:             <input className="input h-9 pl-8" placeholder="Search conversations..."
+ 336:               value={q} onChange={(e) => setQ(e.target.value)} />
+ 337:           </div>
+ 338:           <div className="flex flex-wrap gap-1.5 text-2xs">
+ 339:             <select className="input h-7 w-auto px-2 py-0 text-2xs" value={filter.status}
+ 340:               onChange={(e) => setFilter((f) => ({ ...f, status: e.target.value }))}>
+ 341:               <option value="">All status</option>
+ 342:               <option value="open">Open</option>
+ 343:               <option value="pending">Pending</option>
+ 344:               <option value="closed">Closed</option>
+ 345:             </select>
+ 346:             <select className="input h-7 w-auto px-2 py-0 text-2xs" value={filter.channel}
+ 347:               onChange={(e) => setFilter((f) => ({ ...f, channel: e.target.value }))}>
+ 348:               <option value="">All channels</option>
+ 349:               <option value="whatsapp">WhatsApp</option>
+ 350:               <option value="facebook">Facebook</option>
+ 351:               <option value="instagram">Instagram</option>
+ 352:             </select>
+ 353:             <button className={`rounded-full px-2.5 py-1 font-semibold ${filter.mine ? "bg-brand text-white" : "border border-line text-muted dark:border-slate-700"}`}
+ 354:               onClick={() => setFilter((f) => ({ ...f, mine: !f.mine }))}>Mine</button>
+ 355:             <button className={`rounded-full px-2.5 py-1 font-semibold ${filter.unread ? "bg-brand text-white" : "border border-line text-muted dark:border-slate-700"}`}
+ 356:               onClick={() => setFilter((f) => ({ ...f, unread: !f.unread }))}>Unread</button>
+ 357:             <button className={`rounded-full px-2.5 py-1 font-semibold ${filter.archived ? "bg-brand text-white" : "border border-line text-muted dark:border-slate-700"}`}
+ 358:               onClick={() => setFilter((f) => ({ ...f, archived: !f.archived }))}>Archived</button>
+ 359:             <button className={`rounded-full px-2.5 py-1 font-semibold ${filter.needsHuman ? "bg-rose-600 text-white" : "border border-line text-muted dark:border-slate-700"}`}
+ 360:               onClick={() => setFilter((f) => ({ ...f, needsHuman: !f.needsHuman }))}>Needs human</button>
+ 361:           </div>
+ 362:         </div>
+ 363: 
+ 364:         <div className="min-h-0 flex-1 overflow-y-auto scrollbar-thin">
+ 365:           {filtered.map((c) => (
+ 366:             <button key={c.id} onClick={() => openConv(c)}
+ 367:               className={`block w-full border-b border-line px-3 py-2.5 text-left transition hover:bg-slate-50 dark:border-slate-800 dark:hover:bg-slate-800/60 ${active?.id === c.id ? "bg-brand-soft dark:bg-slate-800" : ""}`}>
+ 368:               <div className="flex items-center gap-2">
+ 369:                 <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${PRIO_DOT[c.priority] ?? "bg-slate-300"}`} />
+ 370:                 <span className="truncate text-[13px] font-semibold">
+ 371:                   {c.leads?.name || c.leads?.phone || "Unknown"}
+ 372:                 </span>
+ 373:                 {pinned.has(c.id) && <IconPin className="h-3 w-3 shrink-0 text-brand" />}
+ 374:                 {c.needs_human && (
+ 375:                   <span className="badge shrink-0 bg-rose-600 text-white">needs human</span>
+ 376:                 )}
+ 377:                 {c.sla_first_breached && c.status !== "closed" && (
+ 378:                   <span className="badge bg-rose-100 text-rose-700 dark:bg-rose-900/50 dark:text-rose-300">SLA</span>
+ 379:                 )}
+ 380:                 <span className="ml-auto shrink-0 text-2xs text-muted">
+ 381:                   {c.last_message_at ? fmtWhen(c.last_message_at) : ""}
+ 382:                 </span>
+ 383:               </div>
+ 384:               <div className="mt-0.5 flex items-center gap-2">
+ 385:                 <span className={`badge ${CH_BADGE[c.channel] ?? ""}`}>{c.channel}</span>
+ 386:                 {c.leads?.is_spam && <span className="badge bg-amber-100 text-amber-700 dark:bg-amber-900/50 dark:text-amber-300">spam</span>}
+ 387:                 {c.leads?.is_blocked && <span className="badge bg-slate-200 text-slate-600 dark:bg-slate-700 dark:text-slate-300">blocked</span>}
+ 388:                 <span className="truncate text-xs text-muted">{c.last_message_text}</span>
+ 389:                 {c.unread_count > 0 && (
+ 390:                   <span className="ml-auto flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-brand px-1 text-[10px] font-bold text-white">
+ 391:                     {c.unread_count}
+ 392:                   </span>
+ 393:                 )}
+ 394:               </div>
+ 395:             </button>
+ 396:           ))}
+ 397:           {filtered.length === 0 && (
+ 398:             <p className="p-6 text-center text-xs text-muted">No conversations match.</p>
+ 399:           )}
+ 400:         </div>
+ 401:       </div>
+ 402: 
+ 403:       {/* ------------ thread pane ------------- */}
+ 404:       {active ? (
+ 405:         <div className="flex min-w-0 flex-1 flex-col">
+ 406:           {/* header */}
+ 407:           <div className="flex flex-wrap items-center gap-2 border-b border-line px-3 py-2 dark:border-slate-800">
+ 408:             <button className="btn-ghost h-8 w-8 p-0 md:hidden" onClick={() => setActive(null)} aria-label="Back">
+ 409:               <IconBack />
+ 410:             </button>
+ 411:             <div className="min-w-0">
+ 412:               <div className="truncate text-[13.5px] font-bold">
+ 413:                 {active.leads?.name || active.leads?.phone || "Unknown"}
+ 414:               </div>
+ 415:               <div className="text-2xs text-muted">
+ 416:                 {active.leads?.phone} {"\u00b7"} {active.channel}
+ 417:                 {active.assigned_to && (
+ 418:                   <> {"\u00b7"} assigned to {members.find((m) => m.id === active.assigned_to)?.full_name?.split(" ")[0] ?? "someone"}</>
+ 419:                 )}
+ 420:               </div>
+ 421:             </div>
+ 422:             <div className="ml-auto flex flex-wrap items-center gap-1.5">
+ 423:               <select className="input h-8 w-auto px-2 py-0 text-xs" value={active.status}
+ 424:                 onChange={(e) => patchConv({ status: e.target.value })}>
+ 425:                 <option value="open">Open</option>
+ 426:                 <option value="pending">Pending</option>
+ 427:                 <option value="closed">Closed</option>
+ 428:               </select>
+ 429:               <select className="input h-8 w-auto px-2 py-0 text-xs" value={active.priority}
+ 430:                 onChange={(e) => patchConv({ priority: e.target.value })}>
+ 431:                 <option value="low">Low</option>
+ 432:                 <option value="medium">Medium</option>
+ 433:                 <option value="high">High</option>
+ 434:                 <option value="urgent">Urgent</option>
+ 435:               </select>
+ 436:               <button className={`btn-ghost h-8 px-2 text-2xs font-semibold ${active.needs_human ? "text-rose-600" : ""}`}
+ 437:                 title={active.needs_human ? "Let the assistant reply again" : "Stop the assistant and handle this yourself"}
+ 438:                 disabled={aiBusy}
+ 439:                 onClick={() => toggleAi(active.needs_human ? "resume" : "handoff")}>
+ 440:                 {active.needs_human ? "Resume AI" : "Pause AI"}
+ 441:               </button>              <button className="btn-ghost h-8 w-8 p-0" title="Transfer" onClick={() => setShowTransfer(true)}>
+ 442:                 <IconTransfer className="h-4 w-4" />
+ 443:               </button>
+ 444:               <button className={`btn-ghost h-8 w-8 p-0 ${pinned.has(active.id) ? "text-brand" : ""}`}
+ 445:                 title="Pin" onClick={togglePin}>
+ 446:                 <IconPin className="h-4 w-4" />
+ 447:               </button>
+ 448:               <button className="btn-ghost h-8 w-8 p-0" title={active.is_archived ? "Unarchive" : "Archive"}
+ 449:                 onClick={() => patchConv({ is_archived: !active.is_archived })}>
+ 450:                 <IconArchive className="h-4 w-4" />
+ 451:               </button>
+ 452:               <button className={`btn-ghost h-8 w-8 p-0 ${active.leads?.is_blocked ? "text-rose-600" : ""}`}
+ 453:                 title={active.leads?.is_blocked ? "Unblock contact" : "Block contact"}
+ 454:                 onClick={() => patchLead({ is_blocked: !active.leads?.is_blocked })}>
+ 455:                 <IconBlock className="h-4 w-4" />
+ 456:               </button>
+ 457:             </div>
+ 458:           </div>
+ 459: 
+ 460:           {active.needs_human && (
+ 461:             <div className="flex flex-wrap items-center gap-2 bg-rose-50 px-4 py-2 text-xs font-medium text-rose-800 dark:bg-rose-950/40 dark:text-rose-300">
+ 462:               <span className="font-bold">Waiting for a human.</span>
+ 463:               <span className="text-rose-700/80 dark:text-rose-400">
+ 464:                 {active.handoff_reason || "The assistant could not answer this one."}
+ 465:               </span>
+ 466:               <button className="ml-auto rounded-lg bg-rose-600 px-2.5 py-1 text-2xs font-semibold text-white disabled:opacity-50"
+ 467:                 disabled={aiBusy} onClick={() => toggleAi("resume")}>
+ 468:                 {aiBusy ? "Working..." : "Resume assistant"}
+ 469:               </button>
+ 470:             </div>
+ 471:           )}
+ 472:           {lockedName && (
+ 473:             <div className="flex items-center gap-2 bg-amber-50 px-4 py-2 text-xs font-medium text-amber-800 dark:bg-amber-950/40 dark:text-amber-300">
+ 474:               <IconLock className="h-3.5 w-3.5" />
+ 475:               {lockedName} is replying to this conversation right now.
+ 476:               <button className="ml-auto font-semibold underline"
+ 477:                 onClick={async () => {
+ 478:                   const { data } = await supabase.rpc("claim_conversation", { p_conv: active.id });
+ 479:                   if (data?.ok) setLockedBy(null);
+ 480:                 }}>
+ 481:                 Retry
+ 482:               </button>
+ 483:             </div>
+ 484:           )}
+ 485: 
+ 486:           {/* tabs */}
+ 487:           <div className="flex gap-4 border-b border-line px-4 dark:border-slate-800">
+ 488:             {(["reply", "notes"] as const).map((t) => (
+ 489:               <button key={t}
+ 490:                 className={`border-b-2 py-2 text-xs font-semibold capitalize ${tab === t ? "border-brand text-brand" : "border-transparent text-muted"}`}
+ 491:                 onClick={() => setTab(t)}>
+ 492:                 {t === "notes" ? `Internal notes (${notes.length})` : "Conversation"}
+ 493:               </button>
+ 494:             ))}
+ 495:           </div>
+ 496: 
+ 497:           {tab === "reply" ? (
+ 498:             <>
+ 499:               <div className="min-h-0 flex-1 space-y-2 overflow-y-auto p-4 scrollbar-thin">
+ 500:                 {msgs.map((m) => (
+ 501:                   <div key={m.id} className={`group flex ${m.direction === "out" ? "justify-end" : "justify-start"}`}>
+ 502:                     <div className={`relative max-w-[75%] rounded-2xl px-3 py-2 text-[13px] ${
+ 503:                       m.direction === "out"
+ 504:                         ? "rounded-br-sm bg-brand text-white"
+ 505:                         : "rounded-bl-sm bg-slate-100 dark:bg-slate-800"
+ 506:                     }`}>
+ 507:                       {m.body}
+ 508:                       <div className={`mt-1 flex items-center gap-1.5 text-[10px] ${m.direction === "out" ? "text-white/70" : "text-muted"}`}>
+ 509:                         {fmtWhen(m.created_at, true)}
+ 510:                         {m.is_automated && <span>{"\u00b7"} bot</span>}
+ 511:                         {m.direction === "out" && (
+ 512:                           <span>{"\u00b7"} {m.status === "read" ? "\u2713\u2713 read" : m.status === "delivered" ? "\u2713\u2713" : m.status === "failed" ? "failed" : "\u2713"}</span>
+ 513:                         )}
+ 514:                         <button
+ 515:                           className={`opacity-0 transition group-hover:opacity-100 ${starred.has(m.id) ? "opacity-100 text-amber-400" : ""}`}
+ 516:                           onClick={() => toggleStar(m)} title="Star message">
+ 517:                           <IconStar className="h-3 w-3" />
+ 518:                         </button>
+ 519:                       </div>
+ 520:                       {m.error_text && (
+ 521:                         <p className="mt-1 text-[10px] text-rose-200">{m.error_text}</p>
+ 522:                       )}
+ 523:                     </div>
+ 524:                   </div>
+ 525:                 ))}
+ 526:                 <div ref={endRef} />
+ 527:               </div>
+ 528: 
+ 529:               {/* composer */}
+ 530:               <div className="border-t border-line p-3 dark:border-slate-800">
+ 531:                 {!windowOpen && active.channel === "whatsapp" && (
+ 532:                   <p className="mb-2 rounded-lg bg-amber-50 px-3 py-1.5 text-2xs text-amber-800 dark:bg-amber-950/40 dark:text-amber-300">
+ 533:                     24-hour window closed -- only approved templates can be sent (Templates page).
+ 534:                   </p>
+ 535:                 )}
+ 536:                 {error && <p className="mb-2 text-xs text-rose-600">{error}</p>}
+ 537:                 {cannedMatch.length > 0 && (
+ 538:                   <div className="mb-2 overflow-hidden rounded-lg border border-line dark:border-slate-700">
+ 539:                     {cannedMatch.slice(0, 5).map((c) => (
+ 540:                       <button key={c.id} onClick={() => insertCanned(c)}
+ 541:                         className="block w-full px-3 py-1.5 text-left text-xs hover:bg-slate-50 dark:hover:bg-slate-800">
+ 542:                         <span className="font-semibold text-brand">{c.shortcut}</span> -- {c.title}
+ 543:                       </button>
+ 544:                     ))}
+ 545:                   </div>
+ 546:                 )}
+ 547:                 <div className="flex items-end gap-2">
+ 548:                   <div className="relative flex-1">
+ 549:                     <textarea
+ 550:                       className="input min-h-[40px] resize-none py-2 pr-16"
+ 551:                       rows={1}
+ 552:                       placeholder='Type a message... ("/" for quick replies, {{name}} works)'
+ 553:                       value={text}
+ 554:                       disabled={!!lockedName || active.leads?.is_blocked}
+ 555:                       onChange={(e) => setText(e.target.value)}
+ 556:                       onKeyDown={(e) => {
+ 557:                         if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
+ 558:                       }}
+ 559:                     />
+ 560:                     <div className="absolute bottom-1.5 right-1.5 flex gap-1">
+ 561:                       <button className="btn-ghost h-7 w-7 border-0 p-0" title="Quick replies"
+ 562:                         onClick={() => setShowCanned((s) => !s)}>{"\u26a1"}</button>
+ 563:                       <button className="btn-ghost h-7 w-7 border-0 p-0" title="Schedule message"
+ 564:                         onClick={() => setShowSchedule((s) => !s)}>
+ 565:                         <IconClock className="h-4 w-4" />
+ 566:                       </button>
+ 567:                     </div>
+ 568:                   </div>
+ 569:                   <button className="btn h-10 w-10 p-0" onClick={send}
+ 570:                     disabled={busy || !text.trim() || !!lockedName || !!active.leads?.is_blocked}
+ 571:                     aria-label="Send">
+ 572:                     <IconSend />
+ 573:                   </button>
+ 574:                 </div>
+ 575: 
+ 576:                 {showCanned && (
+ 577:                   <div className="mt-2 max-h-48 overflow-y-auto rounded-lg border border-line scrollbar-thin dark:border-slate-700">
+ 578:                     {canned.map((c) => (
+ 579:                       <button key={c.id} onClick={() => insertCanned(c)}
+ 580:                         className="block w-full border-b border-line px-3 py-2 text-left text-xs last:border-0 hover:bg-slate-50 dark:border-slate-800 dark:hover:bg-slate-800">
+ 581:                         <div className="flex items-center justify-between">
+ 582:                           <span className="font-semibold">{c.title}</span>
+ 583:                           <span className="badge bg-slate-100 text-muted dark:bg-slate-800">{c.category}</span>
+ 584:                         </div>
+ 585:                         <p className="mt-0.5 truncate text-muted">{c.body}</p>
+ 586:                       </button>
+ 587:                     ))}
+ 588:                     {canned.length === 0 && (
+ 589:                       <p className="p-3 text-xs text-muted">No quick replies yet -- add them on the Templates page.</p>
+ 590:                     )}
+ 591:                   </div>
+ 592:                 )}
+ 593: 
+ 594:                 {showSchedule && (
+ 595:                   <div className="mt-2 flex items-center gap-2">
+ 596:                     <input type="datetime-local" className="input h-9 w-auto"
+ 597:                       value={scheduleAt} onChange={(e) => setScheduleAt(e.target.value)} />
+ 598:                     <button className="btn h-9" onClick={schedule} disabled={busy || !text.trim() || !scheduleAt}>
+ 599:                       Schedule
+ 600:                     </button>
+ 601:                     <span className="text-2xs text-muted">The message box text will be sent at that time</span>
+ 602:                   </div>
+ 603:                 )}
+ 604:               </div>
+ 605:             </>
+ 606:           ) : (
+ 607:             /* notes tab */
+ 608:             <div className="flex min-h-0 flex-1 flex-col">
+ 609:               <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4 scrollbar-thin">
+ 610:                 {notes.map((n) => (
+ 611:                   <div key={n.id} className="rounded-xl border border-amber-200 bg-amber-50 p-3 dark:border-amber-800 dark:bg-amber-950/30">
+ 612:                     <div className="mb-1 flex justify-between text-2xs text-amber-700 dark:text-amber-400">
+ 613:                       <span className="font-semibold">{n.profiles?.full_name || n.profiles?.email || "Teammate"}</span>
+ 614:                       <span>{new Date(n.created_at).toLocaleString()}</span>
+ 615:                     </div>
+ 616:                     <p className="whitespace-pre-wrap text-[13px]">{n.body}</p>
+ 617:                   </div>
+ 618:                 ))}
+ 619:                 {notes.length === 0 && (
+ 620:                   <p className="text-center text-xs text-muted">
+ 621:                     Internal notes are only visible to your team. Use @FirstName to mention a teammate.
+ 622:                   </p>
+ 623:                 )}
+ 624:               </div>
+ 625:               <div className="flex items-end gap-2 border-t border-line p-3 dark:border-slate-800">
+ 626:                 <textarea className="input min-h-[40px] flex-1 resize-none py-2" rows={1}
+ 627:                   placeholder="Add an internal note... (@FirstName to notify)"
+ 628:                   value={noteText} onChange={(e) => setNoteText(e.target.value)}
+ 629:                   onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); addNote(); } }} />
+ 630:                 <button className="btn h-10" onClick={addNote} disabled={!noteText.trim()}>Add</button>
+ 631:               </div>
+ 632:             </div>
+ 633:           )}
+ 634:         </div>
+ 635:       ) : (
+ 636:         <div className="hidden flex-1 items-center justify-center md:flex">
+ 637:           <p className="text-sm text-muted">Pick a conversation to start.</p>
+ 638:         </div>
+ 639:       )}
+ 640: 
+ 641:       {/* transfer modal */}
+ 642:       {showTransfer && active && (
+ 643:         <div className="fixed inset-0 z-50 flex items-center justify-center bg-ink/40 p-4" onClick={() => setShowTransfer(false)}>
+ 644:           <div className="card w-full max-w-sm" onClick={(e) => e.stopPropagation()}>
+ 645:             <h3 className="mb-3 text-[13.5px] font-bold">Transfer conversation</h3>
+ 646:             <div className="space-y-1">
+ 647:               {members.filter((m) => m.id !== active.assigned_to).map((m) => (
+ 648:                 <button key={m.id}
+ 649:                   className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-[13px] hover:bg-slate-50 dark:hover:bg-slate-800"
+ 650:                   onClick={async () => {
+ 651:                     await patchConv({ assigned_to: m.id });
+ 652:                     setShowTransfer(false);
+ 653:                   }}>
+ 654:                   <span>{m.full_name || m.email}</span>
+ 655:                   <span className="badge bg-slate-100 capitalize text-muted dark:bg-slate-800">{m.role}</span>
+ 656:                 </button>
+ 657:               ))}
+ 658:             </div>
+ 659:             <button className="btn-ghost mt-3 w-full" onClick={() => setShowTransfer(false)}>Cancel</button>
+ 660:           </div>
+ 661:         </div>
+ 662:       )}
+ 663:     </div>
+ 664:   );
+ 665: }
+ 666: 
+ 667: export default function InboxPage() {
+ 668:   return (
+ 669:     <Suspense>
+ 670:       <InboxInner />
+ 671:     </Suspense>
+ 672:   );
+ 673: }
+ 674: /* Aaj hole time, gotokal hole "Yesterday", tar age hole tarikh */
+ 675: function fmtWhen(iso: string, withTime = false): string {
+ 676:   const d = new Date(iso);
+ 677:   const now = new Date();
+ 678:   const time = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+ 679:   const dayStart = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+ 680:   const dayDiff = Math.round((dayStart(now) - dayStart(d)) / 86400000);
+ 681:   if (dayDiff <= 0) return time;
+ 682:   if (dayDiff === 1) return withTime ? `Yesterday ${time}` : "Yesterday";
+ 683:   const date = d.toLocaleDateString([], {
+ 684:     day: "numeric",
+ 685:     month: "short",
+ 686:     ...(d.getFullYear() !== now.getFullYear() ? { year: "numeric" as const } : {}),
+ 687:   });
+ 688:   return withTime ? `${date}, ${time}` : date;
+ 689: }

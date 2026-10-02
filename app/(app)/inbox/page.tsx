@@ -8,6 +8,7 @@ import {
   IconSend, IconSearch, IconClock, IconStar, IconPin, IconArchive,
   IconTransfer, IconLock, IconBlock, IconBack,
 } from "@/components/Icons";
+import { MessageMedia, AttachButton } from "@/components/MessageMedia";
 
 /* ============================== types =================================== */
 interface Conv {
@@ -24,7 +25,7 @@ interface Conv {
 interface Msg {
   id: string; direction: "in" | "out"; body: string | null; msg_type: string;
   status: string; error_text: string | null; is_automated: boolean;
-  sender_id: string | null; created_at: string;
+  sender_id: string | null; created_at: string; media_url?: string | null;
 }
 interface Canned { id: string; title: string; shortcut: string | null; category: string; body: string }
 interface Member { id: string; full_name: string | null; email: string | null; role: string }
@@ -504,7 +505,7 @@ function InboxInner() {
                         ? "rounded-br-sm bg-brand text-white"
                         : "rounded-bl-sm bg-slate-100 dark:bg-slate-800"
                     }`}>
-                      {m.body}
+                      <MessageMedia m={m} />
                       <div className={`mt-1 flex items-center gap-1.5 text-[10px] ${m.direction === "out" ? "text-white/70" : "text-muted"}`}>
                         {fmtWhen(m.created_at, true)}
                         {m.is_automated && <span>{"\u00b7"} bot</span>}
@@ -547,7 +548,7 @@ function InboxInner() {
                 <div className="flex items-end gap-2">
                   <div className="relative flex-1">
                     <textarea
-                      className="input min-h-[40px] resize-none py-2 pr-16"
+                      className="input min-h-[40px] resize-none py-2 pr-24"
                       rows={1}
                       placeholder='Type a message... ("/" for quick replies, {{name}} works)'
                       value={text}
@@ -558,6 +559,7 @@ function InboxInner() {
                       }}
                     />
                     <div className="absolute bottom-1.5 right-1.5 flex gap-1">
+                      <AttachButton conversationId={active.id} disabled={!windowOpen || !!lockedName || !!active.leads?.is_blocked || active.channel !== "whatsapp"} onSent={(msg) => setMsgs((p) => (p.some((x) => x.id === msg.id) ? p : [...p, msg]))} />
                       <button className="btn-ghost h-7 w-7 border-0 p-0" title="Quick replies"
                         onClick={() => setShowCanned((s) => !s)}>{"\u26a1"}</button>
                       <button className="btn-ghost h-7 w-7 border-0 p-0" title="Schedule message"

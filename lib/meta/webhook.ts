@@ -551,13 +551,14 @@ function extractText(msg: any): string {
     case "image":
     case "video":
     case "document":
-    case "audio":  return msg[msg.type]?.caption ?? `[${msg.type}]`;
+    case "audio":  return msg[msg.type]?.caption ?? (msg.type === "document" ? msg.document?.filename : undefined) ?? `[${msg.type}]`;
+    case "sticker": return "[sticker]";
     default:       return `[${msg.type}]`;
   }
 }
 
 function extractMediaId(msg: any): string | null {
-  return msg?.image?.id ?? msg?.video?.id ?? msg?.document?.id ?? msg?.audio?.id ?? null;
+  return msg?.image?.id ?? msg?.video?.id ?? msg?.document?.id ?? msg?.audio?.id ?? msg?.sticker?.id ?? null;
 }
 
 /** false ferot dile message ta duplicate (Meta retry). */
