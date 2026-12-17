@@ -63,9 +63,12 @@ export async function GET(req: NextRequest) {
     .select("id")
     .eq("status", "draft")
     .not("scheduled_at", "is", null)
-    .lte("scheduled_at", new Date().toISOString());
+    .lte("scheduled_at", new Date().toISOString())
+    // Safety: a draft more than 24 hours overdue is stale (the system was off
+    // or the schedule was forgotten) -- it is never started automatically.
+    .gte("scheduled_at", new Date(Date.now() - 24 * 60 * 60_000).toISOString());
   for (const c of dueCampaigns ?? []) {
-    await db.from("campaigns").update({ status: "running" }).eq("id", c.id);
+    await db.from("campaigns").update({ status: "running" }).eq("id", c.id).eq("status", "draft");
     report.campaigns_activated++;
   }
 
@@ -77,35 +80,30 @@ export async function GET(req: NextRequest) {
   // Vercel Cron only fires once a day). Round-robin means one huge
   // campaign for Client A can never starve a smaller Client B campaign
   // running at the same time.
-  const appUrl = process.env.NEXT_PUBLIC_APP_URL ?? "";
-  let activeCampaignIds: string[] = ((await db
+  // Call back into this same deployment (the host this request arrived on).
+  const appUrl = new URL(req.url).origin;
+  const activeCampaignIds: string[] = ((await db
     .from("campaigns").select("id").eq("status", "running")).data ?? [])
     .map((c: { id: string }) => c.id);
 
-  while (activeCampaignIds.length > 0 && timeLeft() > 5_000) {
-    const nextRound: string[] = [];
-    for (const campaignId of activeCampaignIds) {
-      if (timeLeft() <= 5_000) { nextRound.push(campaignId, ...activeCampaignIds.slice(activeCampaignIds.indexOf(campaignId) + 1)); break; }
-      try {
-        const res = await fetch(`${appUrl}/api/campaigns/send`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json", "x-cron-secret": expected },
-          body: JSON.stringify({ campaignId }),
-          signal: AbortSignal.timeout(15_000),
-        });
-        const j = await res.json().catch(() => ({}));
-        report.campaign_chunks_processed++;
-        // Keep polling this campaign next round unless the chunk endpoint
-        // itself says it's done (or it errored -- either way, stop hammering
-        // a campaign that isn't making progress this tick; the next cron
-        // tick will pick it back up if it's still "running").
-        if (res.ok && !j.done) nextRound.push(campaignId);
-      } catch {
-        // best-effort -- next cron tick will retry this campaign
-      }
+  // Auto-send (server side): every running campaign gets one send call per
+  // tick, all started together. Each call works for up to ~35s on its own, so
+  // with a tick every minute a broadcast keeps moving with no browser open.
+  // The calls are awaited at the very end of this function, so the scheduled
+  // messages and SLA checks below are not held up behind them.
+  const campaignKicks: Promise<void>[] = activeCampaignIds.map(async (campaignId) => {
+    try {
+      const res = await fetch(`${appUrl}/api/campaigns/send`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-cron-secret": expected },
+        body: JSON.stringify({ campaignId }),
+        signal: AbortSignal.timeout(Math.max(5_000, timeLeft() + 7_000)),
+      });
+      if (res.ok) report.campaign_chunks_processed++;
+    } catch {
+      // best-effort -- the next tick retries this campaign
     }
-    activeCampaignIds = nextRound;
-  }
+  });
 
   // ---- 1. Scheduled messages ----
   const { data: due } = await db.rpc("claim_due_scheduled", { p_limit: 25 });
@@ -186,5 +184,8 @@ export async function GET(req: NextRequest) {
     }
   }
 
+  // Let the campaign send calls started above finish (or time out) before
+  // this function ends.
+  await Promise.all(campaignKicks);
   return NextResponse.json({ ok: true, ...report });
 }

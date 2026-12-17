@@ -24,6 +24,8 @@ export async function POST(req: NextRequest) {
   // ("Send failed.") and the claimed recipients stay stuck in "sending".
   const startedAt = Date.now();
   const TIME_BUDGET_MS = 35_000;
+  const CHUNK_SIZE = 50; // recipients claimed per call
+  const SEND_CONCURRENCY = 5; // recipients handled at the same time
   // Allow the cron job to drive scheduled/in-progress campaigns without a
   // logged-in user session (Section 15/29 -- scheduled broadcasts run headless).
   const cronSecret = req.headers.get("x-cron-secret") ?? "";
@@ -95,8 +97,17 @@ export async function POST(req: NextRequest) {
   }
 
   const cap = await checkSendCap(ctx.orgId, creds.dailySendCap, creds.businessHours.tz);
-  if (!cap.allowed)
-    return jsonError(`Daily send limit reached (${cap.cap}). Resume tomorrow.`, 429);
+  // Meta counts business-initiated conversations over a ROLLING 24 hours, not a
+  // calendar day. Broadcasts therefore also respect the cap over the last 24
+  // hours, so a campaign that resumes after midnight cannot overshoot Meta's
+  // limit (messages over that limit are rejected and lost).
+  const { count: broadcast24h } = await db.from("messages")
+    .select("id", { count: "exact", head: true })
+    .eq("org_id", ctx.orgId).eq("direction", "out").eq("source", "broadcast")
+    .gte("created_at", new Date(Date.now() - 24 * 60 * 60_000).toISOString());
+  const capUsed = Math.max(cap.sent, broadcast24h ?? 0);
+  if (capUsed >= cap.cap)
+    return jsonError(`Daily send limit reached (${cap.cap} in 24 hours). Sending continues automatically when the limit frees up.`, 429);
 
   // Template media header: a template with an IMAGE / VIDEO / DOCUMENT header
   // needs that media on every send. Resolved BEFORE any recipient is claimed,
@@ -122,7 +133,7 @@ export async function POST(req: NextRequest) {
     }
   }
 
-  if (campaign.status !== "running") {
+  if (campaign.status !== "running" || !campaign.started_at) {
     // Phase 3, Section 28: capture audience/eligible counts and the actual
     // start time on the campaign row itself, at the moment sending
     // actually begins -- not derived later from campaign_recipients,
@@ -131,7 +142,7 @@ export async function POST(req: NextRequest) {
       .select("id", { count: "exact", head: true }).eq("campaign_id", campaignId);
     await db.from("campaigns").update({
       status: "running",
-      started_at: new Date().toISOString(),
+      started_at: campaign.started_at ?? new Date().toISOString(),
       audience_count: recipientTotal ?? 0,
       eligible_count: recipientTotal ?? 0,
     }).eq("id", campaignId);
@@ -154,7 +165,7 @@ export async function POST(req: NextRequest) {
   await db.rpc("recover_stale_sending_recipients", { p_stale_minutes: 3 });
   // Atomic chunk claim
   const { data: chunk } = await db.rpc("claim_campaign_chunk", {
-    p_campaign: campaignId, p_limit: Math.min(20, cap.cap - cap.sent),
+    p_campaign: campaignId, p_limit: Math.min(CHUNK_SIZE, cap.cap - capUsed),
   });
 
   if (!chunk || chunk.length === 0) {
@@ -183,10 +194,10 @@ export async function POST(req: NextRequest) {
   let sent = 0, failed = 0;
 
   const releasedIds: string[] = [];
-  for (const r of chunk) {
+  const handleOne = async (r: any): Promise<void> => {
     // Auto-send fix: out of time for this call -- hand the rest of the claimed
     // chunk back rather than risk being killed with them still "sending".
-    if (Date.now() - startedAt > TIME_BUDGET_MS) { releasedIds.push(r.id); continue; }
+    if (Date.now() - startedAt > TIME_BUDGET_MS) { releasedIds.push(r.id); return; }
     const { data: lead } = await db.from("leads").select("*")
       .eq("id", r.lead_id).eq("org_id", ctx.orgId).maybeSingle();
     if (!lead || !lead.opt_in || lead.is_blocked || lead.is_spam) {
@@ -194,7 +205,7 @@ export async function POST(req: NextRequest) {
         status: "failed", failed_at: new Date().toISOString(), error_text: "Skipped (opted out / blocked / spam)",
       }).eq("id", r.id);
       failed++;
-      continue;
+      return;
     }
 
     // Compute the variable mapping once -- used for both the guard below
@@ -215,7 +226,7 @@ export async function POST(req: NextRequest) {
         status: "failed", failed_at: new Date().toISOString(), error_text: "Skipped (template variable missing for this contact)",
       }).eq("id", r.id);
       failed++;
-      continue;
+      return;
     }
 
     let providerId = "";
@@ -303,8 +314,18 @@ if (convId) {
         failed++;
       }
     }
-    await new Promise((r2) => setTimeout(r2, 350)); // Meta rate pacing
-  }
+    await new Promise((r2) => setTimeout(r2, 100)); // light pacing per worker
+  };
+  // Send speed: several recipients are handled at the same time, so a big
+  // broadcast finishes in minutes instead of hours. Meta's own rate limit is
+  // far above this.
+  const queue: any[] = [...chunk];
+  const worker = async () => {
+    for (let next = queue.shift(); next; next = queue.shift()) {
+      try { await handleOne(next); } catch (e) { console.error("campaign recipient failed unexpectedly:", e); }
+    }
+  };
+  await Promise.all(Array.from({ length: SEND_CONCURRENCY }, () => worker()));
 
   if (releasedIds.length > 0) {
     await db.from("campaign_recipients").update({ status: "pending", sending_at: null })

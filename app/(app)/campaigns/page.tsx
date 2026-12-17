@@ -541,7 +541,7 @@ export default function CampaignsPage() {
                 </div>
                 {scheduledAt && (
                   <p className="mt-2 text-2xs text-muted">
-                    Starts on {new Date(scheduledAt).toLocaleString()} (your local time) while the Campaigns page is open. If the page is closed then, it starts when the page is next opened (within 24 hours).
+                    Starts automatically on {new Date(scheduledAt).toLocaleString()} (your local time), even if the CRM is closed.
                   </p>
                 )}
               </div>
