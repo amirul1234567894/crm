@@ -8,6 +8,8 @@ import { sanitizeProviderError } from "@/lib/errors";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
+export const revalidate = 0;
+export const fetchCache = "force-no-store";
 
 /**
  * Protita 1–5 min e call korbi (n8n Schedule node / Vercel Cron / UptimeRobot):
