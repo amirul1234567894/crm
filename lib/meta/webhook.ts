@@ -660,13 +660,30 @@ async function upsertLead(
     form_id?: string | null;
   }
 ) {
-  const { data: existing } = await db
+  const { data: bySource } = await db
     .from("leads")
     .select("*")
     .eq("org_id", orgId)
     .eq("channel_uid", input.channel_uid)
     .eq("source", input.source)
     .maybeSingle();
+
+  // Reply-linking fix: a lead that was imported (CSV) or added by hand has
+  // source "import" / "manual", so the source-specific lookup above misses it
+  // when that person writes in on WhatsApp. Match on the phone number instead
+  // of creating a duplicate lead (or dropping the message).
+  let existing = bySource;
+  if (!existing && input.source === "whatsapp" && input.phone && /^[0-9]+$/.test(input.phone)) {
+    const uid = /^[0-9]+$/.test(input.channel_uid) ? input.channel_uid : input.phone;
+    const { data: byPhone } = await db
+      .from("leads")
+      .select("*")
+      .eq("org_id", orgId)
+      .or("phone.eq." + input.phone + ",channel_uid.eq." + uid)
+      .order("created_at", { ascending: true })
+      .limit(1);
+    existing = byPhone?.[0] ?? null;
+  }
 
   if (existing) {
     const patch: Record<string, unknown> = {};
