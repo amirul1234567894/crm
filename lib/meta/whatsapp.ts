@@ -47,17 +47,27 @@ export async function sendTemplate(
   to: string,
   templateName: string,
   language: string,
-  bodyParams: string[] = []
+  bodyParams: string[] = [],
+  header?: TemplateHeaderMedia | null
 ): Promise<string> {
-  const components =
-    bodyParams.length > 0
-      ? [{ type: "body", parameters: bodyParams.map((t) => ({ type: "text", text: t })) }]
-      : undefined;
-  const data = await graphPost(`${creds.phoneNumberId}/messages`, creds.accessToken, {
+  const components: any[] = [];
+  // Media header (image / video / document) must be supplied on every send.
+  if (header && (header.id || header.link)) {
+    const media = header.id ? { id: header.id } : { link: header.link };
+    components.push({ type: "header", parameters: [{ type: header.kind, [header.kind]: media }] });
+  }
+  if (bodyParams.length > 0) {
+    components.push({ type: "body", parameters: bodyParams.map((t) => ({ type: "text", text: t })) });
+  }
+  const data = await graphPost(creds.phoneNumberId + "/messages", creds.accessToken, {
     messaging_product: "whatsapp",
     to,
     type: "template",
-    template: { name: templateName, language: { code: language || "en" }, components },
+    template: {
+      name: templateName,
+      language: { code: language || "en" },
+      components: components.length > 0 ? components : undefined,
+    },
   });
   return data?.messages?.[0]?.id ?? "";
 }
@@ -178,4 +188,84 @@ export async function getMediaInfo(
   } catch {
     return null;
   }
+}
+
+/* ==========================================================================
+   Template media header (image / video / document)
+   ========================================================================== */
+
+export interface TemplateHeaderMedia {
+  kind: "image" | "video" | "document";
+  /** Media id uploaded to this phone number (preferred). */
+  id?: string;
+  /** Fallback: Meta's own sample-media link for the template. */
+  link?: string;
+}
+
+const HEADER_CACHE_MS = 10 * 60_000;
+const headerCache = new Map<string, { at: number; value: TemplateHeaderMedia | null }>();
+
+/**
+ * A template whose header is an IMAGE / VIDEO / DOCUMENT can only be sent if
+ * that media is supplied again on every send. This looks the template up on
+ * Meta and returns what to put in the header component, or null when the
+ * template has no media header (text-only templates are unaffected).
+ * Throws if Meta cannot be reached.
+ */
+export async function resolveTemplateHeader(
+  creds: WaCreds,
+  templateName: string,
+  language: string
+): Promise<TemplateHeaderMedia | null> {
+  if (!creds.businessId || !creds.accessToken) return null;
+
+  const key = creds.businessId + ":" + templateName + ":" + language;
+  const hit = headerCache.get(key);
+  if (hit && Date.now() - hit.at < HEADER_CACHE_MS) return hit.value;
+
+  const res = await fetch(
+    GRAPH + "/" + creds.businessId + "/message_templates?name=" + encodeURIComponent(templateName) +
+      "&fields=name,language,components&limit=100",
+    { headers: { Authorization: "Bearer " + creds.accessToken }, signal: AbortSignal.timeout(15000) }
+  );
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data?.error?.message || "Meta API error " + res.status);
+
+  const list: any[] = data?.data ?? [];
+  const remote =
+    list.find((t) => t.name === templateName && t.language === language) ??
+    list.find((t) => t.name === templateName);
+  const headerComp = (remote?.components ?? []).find((c: any) => c.type === "HEADER");
+  const format = String(headerComp?.format ?? "").toUpperCase();
+
+  let value: TemplateHeaderMedia | null = null;
+  if (format === "IMAGE" || format === "VIDEO" || format === "DOCUMENT") {
+    const kind = format.toLowerCase() as TemplateHeaderMedia["kind"];
+    const link: string | undefined = headerComp?.example?.header_handle?.[0];
+    const media: TemplateHeaderMedia = { kind, link };
+
+    // Preferred: copy Meta's sample media to this phone number and send by id,
+    // so Meta does not have to fetch a link for every recipient.
+    if (link && creds.phoneNumberId) {
+      try {
+        const fileRes = await fetch(link, { signal: AbortSignal.timeout(15000) });
+        if (fileRes.ok) {
+          const fallbackMime = kind === "image" ? "image/jpeg" : kind === "video" ? "video/mp4" : "application/pdf";
+          let mime = (fileRes.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+          if (!mime) mime = fallbackMime;
+          if (kind === "image" && !mime.startsWith("image/")) mime = fallbackMime;
+          if (kind === "video" && !mime.startsWith("video/")) mime = fallbackMime;
+          const blob = new Blob([await fileRes.arrayBuffer()], { type: mime });
+          const ext = mime.split("/")[1] || "bin";
+          media.id = await uploadMedia(creds, blob, mime, "template-header." + ext);
+        }
+      } catch (err) {
+        console.error("Template header upload failed, falling back to link:", err);
+      }
+    }
+    value = media;
+  }
+
+  headerCache.set(key, { at: Date.now(), value });
+  return value;
 }

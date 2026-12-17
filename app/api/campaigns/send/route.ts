@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireOrg, getOrgCredentials, checkSendCap, isWithinBusinessHours, getConnectionBlockReason, markConnectionInvalidOnAuthError } from "@/lib/tenant";
 import { createAdminClient } from "@/lib/supabase/server";
-import { sendTemplate, sendText } from "@/lib/meta/whatsapp";
+import { sendTemplate, sendText, resolveTemplateHeader, type TemplateHeaderMedia } from "@/lib/meta/whatsapp";
 import { parseBody, campaignSend } from "@/lib/schemas";
 import { sanitizeProviderError, jsonError } from "@/lib/errors";
 import { fillVariables } from "@/lib/personalise";
@@ -90,6 +90,30 @@ export async function POST(req: NextRequest) {
   const cap = await checkSendCap(ctx.orgId, creds.dailySendCap, creds.businessHours.tz);
   if (!cap.allowed)
     return jsonError(`Daily send limit reached (${cap.cap}). Resume tomorrow.`, 429);
+
+  // Template media header: a template with an IMAGE / VIDEO / DOCUMENT header
+  // needs that media on every send. Resolved BEFORE any recipient is claimed,
+  // so a problem here never burns recipients.
+  let tplHeader: TemplateHeaderMedia | null = null;
+  if (campaignTemplate) {
+    try {
+      tplHeader = await resolveTemplateHeader(
+        { phoneNumberId: creds.waPhoneNumberId, businessId: creds.waBusinessId, accessToken: creds.accessToken },
+        campaignTemplate.name, campaignTemplate.language ?? "en"
+      );
+    } catch (err) {
+      console.error("resolveTemplateHeader failed:", err);
+      return jsonError("Could not check this template's header on Meta. Nothing was sent -- try again in a minute.", 502);
+    }
+    if (tplHeader && !tplHeader.id && !tplHeader.link) {
+      await db.from("campaigns").update({ status: "failed" }).eq("id", campaignId);
+      return jsonError(
+        "Template " + campaignTemplate.name + " has a " + tplHeader.kind +
+          " header, but Meta returned no sample media for it, so it cannot be sent.",
+        409
+      );
+    }
+  }
 
   if (campaign.status !== "running") {
     // Phase 3, Section 28: capture audience/eligible counts and the actual
@@ -185,7 +209,7 @@ export async function POST(req: NextRequest) {
         const bodyParams = resolveTemplateParams(mapping, lead);
         providerId = await sendTemplate(
           { phoneNumberId: creds.waPhoneNumberId, accessToken: creds.accessToken },
-          to, tpl.name, tpl.language ?? "en", bodyParams
+          to, tpl.name, tpl.language ?? "en", bodyParams, tplHeader
         );
       } else {
         const body = fillVariables(campaign.body_text ?? "", {
