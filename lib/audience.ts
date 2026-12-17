@@ -42,6 +42,9 @@ function isValidPhone(phone: string | null): boolean {
  */
 export async function previewAudience(orgId: string, filters: AudienceFilters): Promise<AudiencePreview> {
   const db = createAdminClient();
+  // Supabase returns at most 1,000 rows per request, so the audience is read
+  // page by page. buildQuery() makes a fresh query for each page.
+  const buildQuery = () => {
   let q = db.from("leads")
     .select("id,name,phone,company,opt_in,is_blocked,is_spam")
     .eq("org_id", orgId);
@@ -53,9 +56,18 @@ export async function previewAudience(orgId: string, filters: AudienceFilters): 
   if (filters.campaignName) q = q.ilike("campaign_name", `%${filters.campaignName}%`);
   if (filters.createdFrom) q = q.gte("created_at", filters.createdFrom);
   if (filters.createdTo) q = q.lte("created_at", filters.createdTo);
-  const { data, error } = await q.limit(20000);
-  if (error) throw new Error("Could not evaluate audience: " + error.message);
-  const leads = data ?? [];
+  return q;
+  };
+  const leads: any[] = [];
+  const MAX_AUDIENCE = 20000;
+  for (let from = 0; from < MAX_AUDIENCE; ) {
+    const { data, error } = await buildQuery().order("id", { ascending: true }).range(from, from + 999);
+    if (error) throw new Error("Could not evaluate audience: " + error.message);
+    const page = (data ?? []) as any[];
+    if (page.length === 0) break;
+    leads.push(...page);
+    from += page.length;
+  }
   const mapping = Array.isArray(filters.variableMapping) ? filters.variableMapping : [];
 
   let opted_out = 0, invalid_phone = 0, blocked_or_spam = 0, missing_variable = 0, window_closed = 0;

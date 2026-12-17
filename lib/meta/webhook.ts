@@ -98,15 +98,35 @@ async function handleWhatsApp(db: any, creds: OrgCredentials, value: any) {
     // Phase 1, Section 26: broadcast sends write to campaign_recipients, not
     // messages -- mirror the same status update there so Delivered/Read counts
     // on the Campaigns and Broadcast Details pages actually move.
-    const recipientPatch: Record<string, unknown> = { status: st.status };
+    // Delivery tracking fix: the timestamps are saved on their own, and the
+    // status only ever moves forward (sent -> delivered -> read). Before, a
+    // "delivered"/"read" status was rejected by the table's status rule, which
+    // also threw away the timestamps -- so Delivered/Read always showed 0.
+    const recipientPatch: Record<string, unknown> = {};
     if (st.status === "delivered") recipientPatch.delivered_at = new Date().toISOString();
     if (st.status === "read") recipientPatch.read_at = new Date().toISOString();
-    if (st.status === "failed") { recipientPatch.error_text = st.errors?.[0]?.title ?? null; recipientPatch.failed_at = new Date().toISOString(); }
-    await db
-      .from("campaign_recipients")
-      .update(recipientPatch)
-      .eq("org_id", creds.orgId)
-      .eq("provider_msg_id", st.id);
+    if (st.status === "failed") {
+      recipientPatch.status = "failed";
+      recipientPatch.error_text = st.errors?.[0]?.title ?? null;
+      recipientPatch.failed_at = new Date().toISOString();
+    }
+    if (Object.keys(recipientPatch).length > 0) {
+      await db
+        .from("campaign_recipients")
+        .update(recipientPatch)
+        .eq("org_id", creds.orgId)
+        .eq("provider_msg_id", st.id);
+    }
+    const forwardFrom = st.status === "delivered" ? ["sent"]
+      : st.status === "read" ? ["sent", "delivered"] : null;
+    if (forwardFrom) {
+      await db
+        .from("campaign_recipients")
+        .update({ status: st.status })
+        .eq("org_id", creds.orgId)
+        .eq("provider_msg_id", st.id)
+        .in("status", forwardFrom);
+    }
 
     // Phase 2, Section 22: surface delivered/read/failed as events too, so
     // n8n (or a future automation-reporting dashboard) can track a

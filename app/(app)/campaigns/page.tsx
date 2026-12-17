@@ -76,17 +76,22 @@ export default function CampaignsPage() {
     ]);
     const list = (cs ?? []) as Campaign[];
     if (list.length) {
-      const { data: recs } = await db
-        .from("campaign_recipients")
-        .select("campaign_id,status")
-        .in("campaign_id", list.map((c) => c.id));
+      // Counts come from one grouped SQL function instead of downloading every
+      // recipient row: Supabase returns at most 1,000 rows per request, so a
+      // big campaign showed wrong numbers. "sent" = accepted by Meta (sent,
+      // delivered or read); "delivered" includes read.
+      const { data: stats } = await db.rpc("campaign_recipient_stats", {
+        p_campaign_ids: list.map((c) => c.id),
+      });
+      const byId: Record<string, any> = {};
+      for (const s of (stats ?? []) as any[]) byId[s.campaign_id] = s;
       for (const c of list) {
-        const mine = (recs ?? []).filter((r: any) => r.campaign_id === c.id);
-        c.total = mine.length;
-        c.sent = mine.filter((r: any) => r.status === "sent").length;
-        c.delivered = mine.filter((r: any) => r.status === "delivered").length;
-        c.read = mine.filter((r: any) => r.status === "read").length;
-        c.failed = mine.filter((r: any) => r.status === "failed").length;
+        const s = byId[c.id];
+        c.total = Number(s?.total ?? 0);
+        c.sent = Number(s?.sent ?? 0);
+        c.delivered = Number(s?.delivered ?? 0);
+        c.read = Number(s?.read_count ?? 0);
+        c.failed = Number(s?.failed ?? 0);
       }
     }
     setRows(list);
@@ -195,8 +200,17 @@ export default function CampaignsPage() {
       .select("id").single();
     if (error || !campaign) { setBusy(null); return setErr("The campaign could not be created."); }
 
-    const { data: leads, error: leadsErr } = await db.from("leads").select("id")
-      .in("id", preview.eligibleLeadIds);
+    // Lead ids travel in the request URL, so check them in small batches --
+    // thousands of ids in one request would be rejected as too long, and a
+    // single response is capped at 1,000 rows.
+    const leads: { id: string }[] = [];
+    let leadsErr: { message: string } | null = null;
+    for (let i = 0; i < preview.eligibleLeadIds.length && !leadsErr; i += 100) {
+      const { data: part, error: partErr } = await db.from("leads").select("id")
+        .in("id", preview.eligibleLeadIds.slice(i, i + 100));
+      if (partErr) leadsErr = partErr;
+      else leads.push(...((part ?? []) as { id: string }[]));
+    }
     if (leadsErr) {
       setBusy(null);
       return setErr("Could not load audience for the new campaign: " + leadsErr.message);
