@@ -247,6 +247,26 @@ export default function CampaignsPage() {
     }
   }
 
+  // Delete removes the campaign and its recipient report for good. A running
+  // campaign must be paused or cancelled first (enforced server-side too).
+  async function deleteCampaign(id: string, name: string) {
+    if (!confirm('Delete "' + name + '"? The campaign and its delivery report will be removed permanently. Messages already sent stay in the inbox.')) return;
+    setBusy(id); setErr("");
+    try {
+      const res = await fetch("/api/campaigns/delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ campaignId: id }),
+      });
+      const j = await res.json().catch(() => ({}));
+      if (!res.ok) setErr(j.error ?? "Could not delete the campaign.");
+    } catch {
+      setErr("Network error deleting the campaign.");
+    } finally {
+      setBusy(null); load();
+    }
+  }
+
   function updateMapping(i: number, patch: Partial<VariableMapping>) {
     setVariableMapping((arr) => arr.map((x, idx) => (idx === i ? { ...x, ...patch } : x)));
   }
@@ -466,6 +486,10 @@ export default function CampaignsPage() {
                           onClick={() => cancelCampaign(c.id, c.name)}>Cancel</button>
                       )}
                     </div>
+                  )}
+                  {c.status !== "running" && (
+                    <button className="btn-ghost ml-2 !px-2.5 !py-1 text-xs text-rose-600" disabled={busy === c.id}
+                      onClick={() => deleteCampaign(c.id, c.name)}>Delete</button>
                   )}
                 </td>
               </tr>
