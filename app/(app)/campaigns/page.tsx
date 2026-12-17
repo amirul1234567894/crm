@@ -9,6 +9,7 @@ import { resolveTemplateParams, renderTemplatePreview, defaultMapping, type Vari
 interface Campaign {
   id: string; name: string; channel: string; status: string;
   template_id: string | null; body_text: string | null; created_at: string;
+  scheduled_at?: string | null;
   total?: number; sent?: number; delivered?: number; read?: number; failed?: number;
 }
 interface Template { id: string; name: string; status: string; body_text: string | null; variables: number }
@@ -29,6 +30,12 @@ const EMPTY_FILTERS: AudienceFilters = {
   status: "", source: "", tag: "", assignedTo: "", campaignName: "", createdFrom: "", createdTo: "",
 };
 
+// Local "YYYY-MM-DDTHH:mm", one hour from now -- default for "Schedule for later".
+function defaultScheduleValue(): string {
+  const d = new Date(Date.now() + 60 * 60_000);
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+}
 export default function CampaignsPage() {
   const org = useOrg();
   const [rows, setRows] = useState<Campaign[]>([]);
@@ -38,6 +45,13 @@ export default function CampaignsPage() {
   const [busy, setBusy] = useState<string | null>(null);
   const [err, setErr] = useState("");
   const runningRef = useRef(false);
+  // Auto-send: stopRef = the campaign the user just paused/cancelled (ends its
+  // loop). blockedRef = campaigns that hit a real blocker, so the auto-runner
+  // leaves them alone until someone presses Run again.
+  const stopRef = useRef<string | null>(null);
+  const blockedRef = useRef<Set<string>>(new Set());
+  const runRef = useRef<((id: string, auto?: boolean) => Promise<void>) | null>(null);
+  runRef.current = runCampaign;
 
   const [name, setName] = useState("");
   const [scheduleMode, setScheduleMode] = useState<"now" | "later">("now");
@@ -80,6 +94,31 @@ export default function CampaignsPage() {
   }, []);
 
   useEffect(() => { load(); }, [load]);
+  // Auto-send: while this page is open, keep "running" campaigns moving and
+  // start scheduled ones when their time arrives -- no button press needed.
+  // The check reads Supabase directly, so it costs no Vercel request unless
+  // there is actually something to send. A scheduled draft more than 24h
+  // overdue is NOT auto-started (stale) -- it waits for a manual Run.
+  useEffect(() => {
+    const tick = async () => {
+      if (runningRef.current) return;
+      const db = createClient();
+      const now = Date.now();
+      const [{ data: running }, { data: due }] = await Promise.all([
+        db.from("campaigns").select("id").eq("status", "running").limit(10),
+        db.from("campaigns").select("id").eq("status", "draft")
+          .lte("scheduled_at", new Date(now).toISOString())
+          .gte("scheduled_at", new Date(now - 24 * 60 * 60_000).toISOString())
+          .limit(10),
+      ]);
+      const next = [...(running ?? []), ...(due ?? [])]
+        .find((c: { id: string }) => !blockedRef.current.has(c.id));
+      if (next && !runningRef.current && runRef.current) runRef.current(next.id, true).catch(() => {});
+    };
+    const first = setTimeout(tick, 3000);
+    const timer = setInterval(tick, 30_000);
+    return () => { clearTimeout(first); clearInterval(timer); };
+  }, []);
 
   useEffect(() => {
     createClient().from("profiles").select("id, full_name, email").eq("is_active", true)
@@ -139,9 +178,9 @@ export default function CampaignsPage() {
     setBusy("create");
     const db = createClient();
 
-    if (scheduleMode === "later" && !scheduledAt) return setErr("A schedule time is required.");
+    if (scheduleMode === "later" && !scheduledAt) { setBusy(null); return setErr("A schedule date and time are required."); }
     if (scheduleMode === "later" && new Date(scheduledAt).getTime() < Date.now() + 60_000)
-      return setErr("The schedule time must be at least 1 minute in the future.");
+    { setBusy(null); return setErr("The schedule time must be at least 1 minute in the future."); }
 
     const { data: campaign, error } = await db
       .from("campaigns")
@@ -194,26 +233,68 @@ export default function CampaignsPage() {
     setBusy(null); load();
   }
 
-  async function runCampaign(id: string) {
+  async function runCampaign(id: string, auto = false) {
     if (runningRef.current) return;
     runningRef.current = true;
     setBusy(id); setErr("");
-    await createClient().from("activity_log").insert({
+    stopRef.current = null;
+    if (!auto) blockedRef.current.delete(id);
+    if (!auto) await createClient().from("activity_log").insert({
       org_id: org.orgId, actor: org.userId, action: "broadcast_launched",
       entity: "campaign", entity_id: id, detail: {},
     });
     try {
-      for (let i = 0; i < 200; i++) {
-        const res = await fetch("/api/campaigns/send", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ campaignId: id }),
-        });
-        const j = await res.json().catch(() => ({}));
-        if (!res.ok) { setErr(j.error ?? "Send failed."); break; }
-        await load();
-        if (j.done) break;
-        await new Promise((r) => setTimeout(r, 1200));
+      // Auto-send: one click keeps going until every recipient is handled. A
+      // timeout, network blip or short rate limit is retried automatically;
+      // only a real blocker (template not approved, daily cap, no access)
+      // stops the run and shows its message.
+      const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+      let softFails = 0;
+      let idle = 0;
+      for (let i = 0; i < 5000; i++) {
+        if (stopRef.current === id) break;
+        let status = 0;
+        let j: any = {};
+        try {
+          const res = await fetch("/api/campaigns/send", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ campaignId: id }),
+          });
+          status = res.status;
+          j = (await res.json().catch(() => null)) ?? {};
+        } catch {
+          status = 0; // offline or connection dropped
+        }
+        if (status >= 200 && status < 300) {
+          if (softFails > 0) { softFails = 0; setErr(""); }
+          await load();
+          if (j.done) break;
+          if (j.sent || j.failed) { idle = 0; await wait(1200); continue; }
+          // Nothing sent this round: waiting for stuck recipients to be
+          // recovered (up to 3 minutes). Poll slowly so the free Vercel plan
+          // is not hammered, and give up if nothing moves for ~5 minutes.
+          idle++;
+          if (idle > 15) {
+            blockedRef.current.add(id);
+            setErr("This campaign is not making progress. Press Run to try again.");
+            break;
+          }
+          await wait(20_000);
+          continue;
+        }
+        const msg: string = typeof j.error === "string" ? j.error : "";
+        const hardStop = [400, 401, 403, 404, 409].includes(status) ||
+          (status === 429 && /daily send limit/i.test(msg));
+        if (hardStop || softFails >= 15) {
+          blockedRef.current.add(id);
+          if (!(auto && (status === 401 || status === 403)))
+            setErr(msg || "Sending keeps failing. Check the connection, then press Run to continue.");
+          break;
+        }
+        softFails++;
+        setErr(`Temporary problem -- retrying automatically (${softFails}/15)...`);
+        await wait(Math.min(60_000, 5000 * softFails));
       }
     } finally {
       runningRef.current = false;
@@ -222,6 +303,7 @@ export default function CampaignsPage() {
   }
 
   async function pauseCampaign(id: string) {
+    stopRef.current = id;
     await createClient().from("campaigns").update({ status: "paused" }).eq("id", id);
     await createClient().from("activity_log").insert({
       org_id: org.orgId, actor: org.userId, action: "broadcast_paused",
@@ -237,6 +319,7 @@ export default function CampaignsPage() {
     if (!confirm(`Cancel "${name}"? Recipients who have not been sent to yet will NOT receive this broadcast. This cannot be undone.`)) return;
     setBusy(id); setErr("");
     try {
+      stopRef.current = id;
       const res = await fetch(`/api/campaigns/${id}/cancel`, { method: "POST" });
       const j = await res.json().catch(() => ({}));
       if (!res.ok) setErr(j.error ?? "Could not cancel the broadcast.");
@@ -425,10 +508,29 @@ export default function CampaignsPage() {
           <div className="rounded-lg border border-line p-3 dark:border-slate-700">
             <div className="mb-2 flex gap-2 text-xs">
               <button className={scheduleMode === "now" ? "btn" : "btn-ghost"} onClick={() => setScheduleMode("now")}>Send now</button>
-              <button className={scheduleMode === "later" ? "btn" : "btn-ghost"} onClick={() => setScheduleMode("later")}>Schedule for later</button>
+              <button className={scheduleMode === "later" ? "btn" : "btn-ghost"}
+                onClick={() => { setScheduleMode("later"); if (!scheduledAt) setScheduledAt(defaultScheduleValue()); }}>Schedule for later</button>
             </div>
             {scheduleMode === "later" && (
-              <input className="input" type="datetime-local" value={scheduledAt} onChange={(e) => setScheduledAt(e.target.value)} />
+              <div>
+                <div className="grid gap-3 md:grid-cols-2">
+                  <div>
+                    <label className="label">Date</label>
+                    <input className="input" type="date" value={scheduledAt.slice(0, 10)}
+                      onChange={(e) => setScheduledAt(e.target.value ? e.target.value + "T" + (scheduledAt.slice(11, 16) || "09:00") : "")} />
+                  </div>
+                  <div>
+                    <label className="label">Time</label>
+                    <input className="input" type="time" value={scheduledAt.slice(11, 16)}
+                      onChange={(e) => setScheduledAt((scheduledAt.slice(0, 10) || defaultScheduleValue().slice(0, 10)) + "T" + (e.target.value || "09:00"))} />
+                  </div>
+                </div>
+                {scheduledAt && (
+                  <p className="mt-2 text-2xs text-muted">
+                    Starts on {new Date(scheduledAt).toLocaleString()} (your local time) while the Campaigns page is open. If the page is closed then, it starts when the page is next opened (within 24 hours).
+                  </p>
+                )}
+              </div>
             )}
           </div>
 
@@ -456,6 +558,9 @@ export default function CampaignsPage() {
                 <td className="td">
                   <Link href={`/campaigns/${c.id}`} className="font-medium text-brand hover:underline">{c.name}</Link>
                   <div className="text-2xs text-muted">{new Date(c.created_at).toLocaleString()}</div>
+                  {c.status === "draft" && c.scheduled_at && (
+                    <div className="text-2xs font-medium text-amber-600">Scheduled: {new Date(c.scheduled_at).toLocaleString()}</div>
+                  )}
                 </td>
                 <td className="td"><span className={`badge ${badge(c.status)}`}>{c.status}</span></td>
                 <td className="td">

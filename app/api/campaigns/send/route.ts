@@ -19,6 +19,11 @@ export const maxDuration = 60;
  * running at the same time can never send the same recipient twice.
  */
 export async function POST(req: NextRequest) {
+  // Auto-send fix: every call must finish well inside maxDuration (60s). If
+  // Vercel kills the function mid-chunk, the browser gets a non-JSON 504
+  // ("Send failed.") and the claimed recipients stay stuck in "sending".
+  const startedAt = Date.now();
+  const TIME_BUDGET_MS = 35_000;
   // Allow the cron job to drive scheduled/in-progress campaigns without a
   // logged-in user session (Section 15/29 -- scheduled broadcasts run headless).
   const cronSecret = req.headers.get("x-cron-secret") ?? "";
@@ -60,7 +65,9 @@ export async function POST(req: NextRequest) {
   const { data: campaign } = await db.from("campaigns").select("*, templates(*)")
     .eq("id", campaignId).eq("org_id", ctx.orgId).maybeSingle();
   if (!campaign) return jsonError("Campaign not found.", 404);
-  if (campaign.status === "done") return NextResponse.json({ ok: true, done: true, sent: 0 });
+  // A cancelled broadcast is final -- never restart it.
+  if (campaign.status === "done" || campaign.status === "cancelled")
+    return NextResponse.json({ ok: true, done: true, sent: 0 });
 
   // Phase 3, Section 16: never let a broadcast run against a template that
   // isn't (or is no longer) Meta-approved -- a template can be rejected or
@@ -140,6 +147,11 @@ export async function POST(req: NextRequest) {
     });
   }
 
+  // Auto-send fix: recipients left in "sending" by an earlier call that was
+  // killed or timed out go back to "pending" here, so a running campaign
+  // heals itself instead of waiting for the once-a-day cron. 3 minutes is
+  // far beyond maxDuration, so nothing that old is still being worked on.
+  await db.rpc("recover_stale_sending_recipients", { p_stale_minutes: 3 });
   // Atomic chunk claim
   const { data: chunk } = await db.rpc("claim_campaign_chunk", {
     p_campaign: campaignId, p_limit: Math.min(20, cap.cap - cap.sent),
@@ -170,7 +182,11 @@ export async function POST(req: NextRequest) {
   const tpl = campaign.templates as any;
   let sent = 0, failed = 0;
 
+  const releasedIds: string[] = [];
   for (const r of chunk) {
+    // Auto-send fix: out of time for this call -- hand the rest of the claimed
+    // chunk back rather than risk being killed with them still "sending".
+    if (Date.now() - startedAt > TIME_BUDGET_MS) { releasedIds.push(r.id); continue; }
     const { data: lead } = await db.from("leads").select("*")
       .eq("id", r.lead_id).eq("org_id", ctx.orgId).maybeSingle();
     if (!lead || !lead.opt_in || lead.is_blocked || lead.is_spam) {
@@ -290,6 +306,10 @@ if (convId) {
     await new Promise((r2) => setTimeout(r2, 350)); // Meta rate pacing
   }
 
+  if (releasedIds.length > 0) {
+    await db.from("campaign_recipients").update({ status: "pending", sending_at: null })
+      .in("id", releasedIds).eq("status", "sending");
+  }
   const { count: pending } = await db.from("campaign_recipients")
     .select("id", { count: "exact", head: true })
     .eq("campaign_id", campaignId).eq("status", "pending");
