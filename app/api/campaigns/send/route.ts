@@ -25,7 +25,7 @@ export async function POST(req: NextRequest) {
   const startedAt = Date.now();
   const TIME_BUDGET_MS = 35_000;
   const CHUNK_SIZE = 150; // recipients claimed per call
-  const SEND_CONCURRENCY = 5; // recipients handled at the same time
+  const SEND_CONCURRENCY = 10; // recipients handled at the same time
   // Allow the cron job to drive scheduled/in-progress campaigns without a
   // logged-in user session (Section 15/29 -- scheduled broadcasts run headless).
   const cronSecret = req.headers.get("x-cron-secret") ?? "";
